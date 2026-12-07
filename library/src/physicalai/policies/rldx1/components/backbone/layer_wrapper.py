@@ -15,6 +15,29 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
 
 
+def masked_scatter_rows(destination: torch.Tensor, row_mask: torch.Tensor, source: torch.Tensor) -> torch.Tensor:
+    """``destination.masked_scatter(row_mask[..., None], source)`` for a per-row mask.
+
+    Gathers the source row of every selected row by its rank instead of compacting
+    the mask, so every intermediate shape is static (no ``NonZero`` in OpenVINO).
+
+    Args:
+        destination: ``(..., D)`` tensor whose selected rows are replaced.
+        row_mask: Boolean mask over the leading dims of ``destination``.
+        source: Rows to scatter, in row-major order of ``row_mask``.
+
+    Returns:
+        A tensor shaped like ``destination``.
+    """
+    width = destination.shape[-1]
+    flat_mask = row_mask.reshape(-1)
+    source = source.reshape(-1, width)
+    # int64 before cumsum: OpenVINO keeps an 8-bit type for bool sums, which wraps at 256.
+    rank = (flat_mask.to(torch.int64).cumsum(0) - 1).clamp(0, source.shape[0] - 1)
+    flat = torch.where(flat_mask[:, None], source[rank], destination.reshape(-1, width))
+    return flat.reshape(destination.shape)
+
+
 class LayerWrapper(nn.Module):
     """Wrap a transformer layer and compress image tokens at a target block.
 

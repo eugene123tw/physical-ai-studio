@@ -46,6 +46,8 @@ from transformers.utils import TransformersKwargs, auto_docstring, is_torchdynam
 from transformers.utils.deprecation import deprecate_kwarg
 from transformers.utils.generic import merge_with_config_defaults
 
+from physicalai.policies.rldx1.components.norms import Fp32BuffersModule
+
 
 class Qwen3VLVisionMLP(nn.Module):
     def __init__(self, config):
@@ -82,7 +84,7 @@ class Qwen3VLVisionPatchEmbed(nn.Module):
         return hidden_states
 
 
-class Qwen3VLVisionRotaryEmbedding(nn.Module):
+class Qwen3VLVisionRotaryEmbedding(Fp32BuffersModule):
     inv_freq: torch.Tensor  # fix linting for `register_buffer`
 
     def __init__(self, dim: int, theta: float = 10000.0) -> None:
@@ -237,27 +239,41 @@ class Qwen3VLVisionAttention(nn.Module):
             )
         else:
             # Other implementations: Process each chunk separately
-            lengths = cu_seqlens[1:] - cu_seqlens[:-1]
-            splits = [
-                torch.split(tensor, lengths.tolist(), dim=2)
-                for tensor in (query_states, key_states, value_states)
-            ]
+            lengths = (cu_seqlens[1:] - cu_seqlens[:-1]).tolist()
+            chunk = lengths[0]
+            if self.config._attn_implementation == "sdpa" and all(length == chunk for length in lengths):
+                # Equal-size images: one batched call instead of one per image.
+                count = len(lengths)
+                batched = [
+                    tensor.reshape(self.num_heads, count, chunk, -1).transpose(0, 1)
+                    for tensor in (query_states, key_states, value_states)
+                ]
+                attn_output = F.scaled_dot_product_attention(
+                    *batched,
+                    dropout_p=0.0 if not self.training else self.attention_dropout,
+                    scale=self.scaling,
+                ).transpose(1, 2)
+            else:
+                splits = [
+                    torch.split(tensor, lengths, dim=2)
+                    for tensor in (query_states, key_states, value_states)
+                ]
 
-            attn_outputs = [
-                attention_interface(
-                    self,
-                    q,
-                    k,
-                    v,
-                    attention_mask=None,
-                    scaling=self.scaling,
-                    dropout=0.0 if not self.training else self.attention_dropout,
-                    is_causal=False,
-                    **kwargs,
-                )[0]
-                for q, k, v in zip(*splits)
-            ]
-            attn_output = torch.cat(attn_outputs, dim=1)
+                attn_outputs = [
+                    attention_interface(
+                        self,
+                        q,
+                        k,
+                        v,
+                        attention_mask=None,
+                        scaling=self.scaling,
+                        dropout=0.0 if not self.training else self.attention_dropout,
+                        is_causal=False,
+                        **kwargs,
+                    )[0]
+                    for q, k, v in zip(*splits)
+                ]
+                attn_output = torch.cat(attn_outputs, dim=1)
 
         attn_output = attn_output.reshape(seq_length, -1).contiguous()
         attn_output = self.proj(attn_output)
@@ -291,7 +307,7 @@ class Qwen3VLVisionBlock(GradientCheckpointingLayer):
         return hidden_states
 
 
-class Qwen3VLTextRotaryEmbedding(nn.Module):
+class Qwen3VLTextRotaryEmbedding(Fp32BuffersModule):
     inv_freq: torch.Tensor  # fix linting for `register_buffer`
 
     def __init__(self, config: Qwen3VLTextConfig, device=None):
@@ -727,12 +743,28 @@ class Qwen3VLVisionModel(Qwen3VLPreTrainedModel):
         Returns:
             hidden_states with motion module residual added (vision_encoder mode) or unchanged (vl_input mode)
         """
-        num_images = grid_thw.shape[0]
+        return self._apply_moss_static(
+            hidden_states,
+            num_images=int(grid_thw.shape[0]),
+            h=int(grid_thw[0, 1].item()),
+            w=int(grid_thw[0, 2].item()),
+            num_frames=num_frames,
+            num_views=num_views,
+        )
+
+    def _apply_moss_static(
+        self,
+        hidden_states: torch.Tensor,
+        *,
+        num_images: int,
+        h: int,
+        w: int,
+        num_frames: int,
+        num_views: int,
+    ) -> torch.Tensor:
+        """Apply MotionModule for a uniform ``(h, w)`` patch grid given as Python ints (trace-safe)."""
         hidden_dim = hidden_states.shape[-1]
         true_batch = num_images // (num_frames * num_views)
-
-        h = grid_thw[0, 1].item()
-        w = grid_thw[0, 2].item()
         num_patches = h * w
 
         # Reshape: (num_images * num_patches, D) -> (B, T, V, P, D)
@@ -763,21 +795,7 @@ class Qwen3VLVisionModel(Qwen3VLPreTrainedModel):
             true_batch * num_views * num_frames * num_patches, hidden_dim
         )
 
-        moss_grid_sizes = torch.tensor(
-            [[num_frames, h, w]] * (true_batch * num_views),
-            dtype=torch.long,
-            device=hidden_states.device,
-        )
-
-        # Debug: log motion module forward info (first call only)
-        if not hasattr(self, "_moss_debug_logged"):
-            print(
-                f"[motion module DEBUG] _apply_moss: batch={true_batch}, T={num_frames}, V={num_views}, "
-                f"H={h}, W={w}, patches={num_patches}, "
-                f"input_shape={moss_input.shape}, grid_sizes={moss_grid_sizes.shape}, "
-                f"injection={self.motion_injection_point}"
-            )
-            self._moss_debug_logged = True
+        moss_grid_sizes = [(num_frames, h, w)] * (true_batch * num_views)
 
         if self.gradient_checkpointing and self.training:
             moss_out = self._gradient_checkpointing_func(

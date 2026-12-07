@@ -22,7 +22,9 @@ pytest.importorskip("robosuite")
 from physicalai.gyms.robocasa import (  # noqa: E402
     ACTION_DIM,
     DEFAULT_CAMERAS,
+    KITCHEN_TASKS,
     OBS_STATE_DIM,
+    RoboCasaBackend,
     RoboCasaGym,
     RoboCasaSplit,
     RoboCasaTaskGroup,
@@ -161,9 +163,7 @@ class TestCreateRobocasaGyms:
 
     def test_create_from_atomic_seen_group(self):
         """``atomic_seen`` produces lazy gyms for every v1.0 atomic task."""
-        gyms = create_robocasa_gyms(
-            RoboCasaTaskGroup.ATOMIC_SEEN, observation_height=128, observation_width=128
-        )
+        gyms = create_robocasa_gyms(RoboCasaTaskGroup.ATOMIC_SEEN, observation_height=128, observation_width=128)
         try:
             assert len(gyms) > 0
             assert all(g._env is None for g in gyms), "constructor must not eagerly build MuJoCo envs"
@@ -223,3 +223,46 @@ class TestStepValidation:
                 gym.step(np.zeros(ACTION_DIM - 1, dtype=np.float32))
         finally:
             gym.close()
+
+
+class TestKitchenBackend:
+    """``backend="kitchen"`` (GR00T Kitchen fork) checks that need no simulator."""
+
+    def test_episode_seed_matches_upstream_lanes(self):
+        """Studio episode i maps to upstream lane i % 5, file episode_{i // 5}."""
+        seeds = [RoboCasaGym._kitchen_episode_seed(42 + i, i) for i in range(11)]
+        assert seeds[:5] == [4_199_999, 4_299_999, 4_399_999, 4_499_999, 4_599_999]
+        assert seeds[5] == 4_200_000
+        assert seeds[10] == 4_200_001
+
+    def test_episode_length_defaults(self):
+        assert _resolve_episode_length("TurnOnSinkFaucet", None, RoboCasaBackend.KITCHEN) == 720
+        assert _resolve_episode_length("OpenDoubleDoor", None, RoboCasaBackend.KITCHEN) == 1000
+        assert _resolve_episode_length("OpenDoubleDoor", 5, RoboCasaBackend.KITCHEN) == 5
+
+    def test_rejects_non_256_images(self):
+        with pytest.raises(ValueError, match="256x256"):
+            RoboCasaGym(task="TurnOnSinkFaucet", backend=RoboCasaBackend.KITCHEN, observation_height=128)
+
+    def test_rejects_unknown_camera(self):
+        with pytest.raises(ValueError, match="no camera"):
+            RoboCasaGym(task="TurnOnSinkFaucet", backend=RoboCasaBackend.KITCHEN, camera_names=["robot0_frontview"])
+
+    def test_rejects_task_group(self):
+        with pytest.raises(ValueError, match="v1.0-only"):
+            create_robocasa_gyms(RoboCasaTaskGroup.ATOMIC_SEEN, backend=RoboCasaBackend.KITCHEN)
+
+    def test_maps_fork_image_keys(self):
+        """Fork ``video.res256_image_*`` keys surface under the ``robot0_*`` camera names."""
+        gym = RoboCasaGym(task="TurnOnSinkFaucet", backend=RoboCasaBackend.KITCHEN)
+        image = np.zeros((256, 256, 3), dtype=np.uint8)
+        raw_obs = {
+            "video.res256_image_side_0": image,
+            "video.res256_image_side_1": image,
+            "video.res256_image_wrist_0": image,
+            "video.res512_image_side_0": np.zeros((512, 512, 3), dtype=np.uint8),
+        }
+        formatted = gym._format_raw_obs(raw_obs)
+        assert set(formatted["pixels"]) == set(DEFAULT_CAMERAS)
+        assert formatted["agent_pos"].shape == (OBS_STATE_DIM,)
+        assert len(KITCHEN_TASKS) == 24

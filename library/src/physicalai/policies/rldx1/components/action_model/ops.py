@@ -10,6 +10,8 @@ import torch
 import torch.nn.functional as F  # noqa: N812
 from torch import nn
 
+from physicalai.policies.rldx1.components.norms import Fp32BuffersModule
+
 
 def precompute_freqs_cis(dim: int, end: int, theta: float = 10000.0) -> torch.Tensor:
     """Precompute RoPE cos/sin tables (Llama style, real-valued for export).
@@ -95,7 +97,7 @@ def apply_rotary_emb(
     return _rotate(xq).type_as(xq), _rotate(xk).type_as(xk)
 
 
-class RoPEEmbedder1D(nn.Module):
+class RoPEEmbedder1D(Fp32BuffersModule):
     """Generate RoPE embeddings for 1D sequences with multiple axes (Llama style)."""
 
     def __init__(

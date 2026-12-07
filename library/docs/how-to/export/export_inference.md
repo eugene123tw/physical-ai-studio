@@ -74,6 +74,9 @@ policy.export("./exports", backend="openvino", post_export_hooks=[my_hook])
 exported OpenVINO IR to INT8 symmetric weights using
 [NNCF](https://github.com/openvinotoolkit/nncf), shrinking the model and
 speeding up inference on Intel hardware. It rewrites the `.xml`/`.bin` in place.
+`compress_weights_openvino_int8_asym` does the same with asymmetric weights
+(per-channel zero point): a little slower than symmetric, but closer to the
+f16 model. Prefer it when the symmetric export misses your accuracy target.
 
 Install the optional dependency first:
 

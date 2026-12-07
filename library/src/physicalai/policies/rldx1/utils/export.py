@@ -22,6 +22,7 @@ from physicalai.policies.rldx1.constants import (
     EMBODIMENT_ID,
     IMAGE_GRID_THW,
     INPUT_IDS,
+    NOISE,
     PIXEL_VALUES,
     POSITION_IDS,
 )
@@ -143,8 +144,8 @@ def build_rldx1_token_composer_params(
     grid_w = image_width // patch_size
     tokens_per_image = (grid_h * grid_w) // (merge_size**2)
 
-    prefix_ids = tokenizer("<|im_start|>user\\n", add_special_tokens=False)["input_ids"]
-    suffix_ids = tokenizer("<|im_end|>\\n", add_special_tokens=False)["input_ids"]
+    prefix_ids = tokenizer("<|im_start|>user\n", add_special_tokens=False)["input_ids"]
+    suffix_ids = tokenizer("<|im_end|>\n", add_special_tokens=False)["input_ids"]
 
     special_tokens = {
         "vision_start": "<|vision_start|>",
@@ -214,7 +215,7 @@ def trim_export_sample(input_sample: dict[str, torch.Tensor] | None) -> dict[str
     """
     if input_sample is None:
         return None
-    input_names = [PIXEL_VALUES, INPUT_IDS, POSITION_IDS, ATTENTION_MASK, STATE]
+    input_names = [PIXEL_VALUES, INPUT_IDS, POSITION_IDS, ATTENTION_MASK, STATE, NOISE]
     return {key: input_sample[key] for key in input_names if key in input_sample}
 
 
@@ -254,6 +255,135 @@ def fp32_weights_for_export(model: torch.nn.Module | None) -> Generator[None, No
 
 # Power of two, so dividing the weights and multiplying them back is exact.
 F16_SAFE_RESIDUAL_SCALE = 16.0
+# Upstream RLDX-1.1 export default; brings GR-1's ~3.9e5 VL-row peak to ~6e3.
+F16_SAFE_VL_ROW_SCALE = 1 / 64
+# OpenVINO GPU INT8 kernels fall back to a slow path on widths that are not a multiple of 64;
+# 128 (MSAT SwiGLU 10,922 -> 11,008) is about 1 % faster than 64 in INT8 on the Arc B70.
+EXPORT_HIDDEN_ALIGNMENT = 128
+
+
+def _pad_chunked_rows(tensor: torch.Tensor, width: int, chunks: int) -> torch.Tensor:
+    """Zero-pad each of ``chunks`` equal row blocks of ``tensor`` to ``width`` rows.
+
+    Returns:
+        The padded tensor with ``chunks * width`` rows.
+    """
+    return torch.cat([
+        F.pad(part, (0, 0) * (part.dim() - 1) + (0, width - part.shape[0])) for part in tensor.chunk(chunks, dim=0)
+    ])
+
+
+def _hidden_layouts(model: nn.Module) -> list[tuple[nn.Linear, nn.Linear, int]]:
+    """Return ``(up, down, chunks)`` pairs whose hidden width can be zero-padded exactly.
+
+    Returns:
+        MSAT SwiGLU (``w12`` holds two chunks) and vision MLP projections; LoRA-wrapped layers are skipped.
+    """
+    from physicalai.policies.rldx1.components.action_model.ops import SwiGLUFFN  # noqa: PLC0415
+    from physicalai.policies.rldx1.components.backbone.modeling_qwen3_vl import Qwen3VLVisionMLP  # noqa: PLC0415
+
+    layouts: list[tuple[nn.Linear, nn.Linear, int]] = []
+    for module in model.modules():
+        if isinstance(module, SwiGLUFFN):
+            up, down, chunks = module.w12, module.w3, 2
+        elif isinstance(module, Qwen3VLVisionMLP):
+            up, down, chunks = module.linear_fc1, module.linear_fc2, 1
+        else:
+            continue
+        if type(up) is nn.Linear and type(down) is nn.Linear:
+            layouts.append((up, down, chunks))
+    return layouts
+
+
+@contextmanager
+def aligned_hidden_widths(model: nn.Module, alignment: int = EXPORT_HIDDEN_ALIGNMENT) -> Generator[None, None, None]:
+    """Temporarily zero-pad MLP hidden widths to a multiple of ``alignment`` (e.g. SwiGLU 10,922 -> 11,008).
+
+    Exact: padded hidden units get zero weights and bias, so they contribute ``act(0) * 0 = 0``.
+
+    Args:
+        model: Module whose SwiGLU / vision MLP layers are padded in place.
+        alignment: Target multiple for the hidden width.
+
+    Yields:
+        None: Control while the widths are padded.
+    """
+    saved: list[tuple[nn.Linear, nn.Linear, nn.Parameter, nn.Parameter | None, nn.Parameter, int, int]] = []
+    try:
+        with torch.no_grad():
+            for up, down, chunks in _hidden_layouts(model):
+                logical = down.in_features
+                width = -(-logical // alignment) * alignment
+                if width == logical:
+                    continue
+                saved.append((up, down, up.weight, up.bias, down.weight, up.out_features, logical))
+                up.weight = nn.Parameter(_pad_chunked_rows(up.weight, width, chunks), requires_grad=False)
+                if up.bias is not None:
+                    up.bias = nn.Parameter(_pad_chunked_rows(up.bias, width, chunks), requires_grad=False)
+                down.weight = nn.Parameter(F.pad(down.weight, (0, width - logical)), requires_grad=False)
+                up.out_features, down.in_features = chunks * width, width
+        yield
+    finally:
+        for up, down, up_weight, up_bias, down_weight, out_features, in_features in saved:
+            up.weight, down.weight = up_weight, down_weight
+            if up_bias is not None:
+                up.bias = up_bias
+            up.out_features, down.in_features = out_features, in_features
+
+
+def _can_rescale_vl_rows(msat: MSAT) -> bool:
+    """Return whether the single-stream VL rows can be rescaled exactly.
+
+    Returns:
+        ``True`` when every single block reads the stream through a
+        scale-invariant pre-norm and ``vl_proj_to_sa`` is a linear layer.
+    """
+    single = cast("list[SingleStreamBlock]", list(msat.single_blocks))
+    return (
+        not msat.use_physics
+        and len(single) > 0
+        and isinstance(msat.vl_proj_to_sa, nn.Linear)
+        and all(isinstance(b.pre_norm, (nn.LayerNorm, RMSNorm)) for b in single)
+    )
+
+
+@contextmanager
+def f16_safe_vl_rows(msat: MSAT, scale: float = F16_SAFE_VL_ROW_SCALE) -> Generator[None, None, None]:
+    """Temporarily store the single-stream VL (cognition) rows multiplied by ``scale``.
+
+    On RLDX-1.1 checkpoints a few ``vl_proj_to_sa`` channels push the VL rows of the
+    single-stream residual stream to 7e4-4e5, past the f16 maximum; the SA rows stay
+    below ~2e3. The output reads only SA rows, and VL rows reach them only through
+    each block's scale-invariant ``pre_norm``, so scaling ``vl_proj_to_sa`` and every
+    VL-row residual update changes the result only through the norm eps.
+
+    Args:
+        msat: The action head to rescale in place.
+        scale: Factor for the VL rows; a power of two keeps the weights round-trip exact.
+
+    Yields:
+        None: Control while the VL rows are rescaled.
+
+    Raises:
+        ValueError: If the VL rows cannot be rescaled exactly.
+    """
+    if not _can_rescale_vl_rows(msat):
+        msg = "MSAT single-stream VL rows cannot be rescaled exactly."
+        raise ValueError(msg)
+    linear = cast("nn.Linear", msat.vl_proj_to_sa)
+    tensors = [t for t in (linear.weight, linear.bias) if t is not None]
+    original_scale = msat.vl_row_scale
+    try:
+        with torch.no_grad():
+            for tensor in tensors:
+                tensor.mul_(scale)
+        msat.vl_row_scale = original_scale * scale
+        yield
+    finally:
+        with torch.no_grad():
+            for tensor in tensors:
+                tensor.div_(scale)
+        msat.vl_row_scale = original_scale
 
 
 def _residual_stream_layout(
@@ -442,6 +572,8 @@ def f16_safe_action_head(root: nn.Module, msat: MSAT, *, untie_first_step: bool)
 
     Both workarounds patch base ``nn.Linear`` weights, so LoRA adapters are folded
     in beforehand; otherwise the adapter branch would skip the rescale and untie.
+    The VL-row rescale is used when the head allows it, otherwise the whole
+    state-action residual stream is rescaled.
 
     Args:
         root: Module traced for export (see ``untie_first_denoising_step``).
@@ -453,7 +585,10 @@ def f16_safe_action_head(root: nn.Module, msat: MSAT, *, untie_first_step: bool)
     """
     with ExitStack() as stack:
         stack.enter_context(merged_lora_scope(msat))
-        stack.enter_context(f16_safe_residual_stream(msat))
+        if _can_rescale_vl_rows(msat):
+            stack.enter_context(f16_safe_vl_rows(msat))
+        else:
+            stack.enter_context(f16_safe_residual_stream(msat))
         if untie_first_step:
             stack.enter_context(untie_first_denoising_step(root, msat))
         yield

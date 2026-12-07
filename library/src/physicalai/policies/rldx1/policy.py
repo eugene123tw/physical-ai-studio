@@ -54,12 +54,15 @@ from transformers.optimization import Adafactor
 
 from physicalai.data import Dataset, Observation
 from physicalai.policies.base import Policy
-from physicalai.policies.rldx1.config import Rldx1Config
+from physicalai.policies.rldx1.config import Rldx1Config, flatten_rldx_config
+from physicalai.policies.rldx1.constants import DEFAULT_REVISION_BY_MODEL_ID
 from physicalai.policies.rldx1.export import Rldx1ExportMixin
 from physicalai.policies.rldx1.model import Rldx1Model
 from physicalai.policies.rldx1.utils.pretrain import (
     extract_camera_names,
     get_default_input_features_for_model_id,
+    read_num_embodiments,
+    resolve_embodiment_id,
     retrieve_safetensors_shards,
 )
 from physicalai.policies.rldx1.utils.stats import (
@@ -85,6 +88,20 @@ if TYPE_CHECKING:
     from .preprocessor import Rldx1Postprocessor
 
 logger = logging.getLogger(__name__)
+
+
+def _download_optional(repo_id: str, filename: str, *, revision: str | None) -> Path | None:
+    """Download ``processor/<filename>`` (RLDX-1.1 layout), else ``<filename>`` (1.0).
+
+    Returns:
+        Local path to the file, or ``None`` when the repo has neither.
+    """
+    for path_in_repo in (f"processor/{filename}", filename):
+        try:
+            return Path(hf_hub_download(repo_id, path_in_repo, revision=revision))  # nosec B615  # caller pins revision
+        except RemoteEntryNotFoundError:
+            continue
+    return None
 
 
 class Rldx1(Rldx1ExportMixin, Policy):
@@ -138,10 +155,16 @@ class Rldx1(Rldx1ExportMixin, Policy):
         compile_model: Reserved for API compatibility with other first-party
             policies. ``Rldx1`` does not support ``torch.compile`` yet; when
             set, the value is ignored and a warning is logged.
-        video_length: Number of VTC temporal frames per observation step (default 4).
-        video_stride: Action-step stride between VTC video frames (default 2).
+        video_length: Number of VTC temporal frames per observation step. ``None``
+            (default) keeps the checkpoint value (4 for video checkpoints, 1 for
+            RLDX-1.1 ``-IMG`` checkpoints), or 4 without a checkpoint.
+        video_stride: Action-step stride between VTC video frames. ``None``
+            (default) keeps the checkpoint value, or 2 without a checkpoint.
             With ``video_length=4, video_stride=2`` the offsets are ``[-6,-4,-2,0]``
             (600 ms at 10 fps). Set ``video_stride=1`` for contiguous frames.
+        state_dropout_prob: Train-time state-feature dropout. Default 0.0, matching
+            upstream fine-tuning scripts; overrides the checkpoint value
+            (``RLDX-1.1-PT`` ships 0.3).
         clip_outliers: Clip normalized state/action to ``[-1, 1]`` at train and
             inference (upstream default ``True``). Set ``False`` (Pi05-style, no
             clip) for wide-range action spaces where ``QUANTILES`` bounds would
@@ -200,8 +223,9 @@ class Rldx1(Rldx1ExportMixin, Policy):
         gradient_checkpointing: bool = True,
         compile_model: bool = False,
         # VTC video window
-        video_length: int = 4,
-        video_stride: int = 2,
+        video_length: int | None = None,
+        video_stride: int | None = None,
+        state_dropout_prob: float = 0.0,
         # Image geometry
         image_min_area: int | None = None,
         # Normalization
@@ -222,12 +246,13 @@ class Rldx1(Rldx1ExportMixin, Policy):
 
         shard_files = None
         if pretrained_name_or_path is not None:
+            download_revision = revision or DEFAULT_REVISION_BY_MODEL_ID.get(pretrained_name_or_path)
             # dataset_stats already provided (e.g. restored from a checkpoint's
             # hparams during load_from_checkpoint) takes precedence -- _from_hf's
             # own extract_dataset_stats() is only a narrow, defaulted fallback.
             self.config, hf_dataset_stats, shard_files, self._camera_names = self._from_hf(
                 pretrained_name_or_path,
-                revision=revision,
+                revision=download_revision,
                 max_state_dim=max_state_dim,
                 max_action_dim=max_action_dim,
                 attn_implementation=attn_implementation,
@@ -255,6 +280,7 @@ class Rldx1(Rldx1ExportMixin, Policy):
                 # VTC video window
                 video_length=video_length,
                 video_stride=video_stride,
+                state_dropout_prob=state_dropout_prob,
                 # Image geometry
                 image_min_area=image_min_area,
                 # Normalization
@@ -298,8 +324,9 @@ class Rldx1(Rldx1ExportMixin, Policy):
                 use_bf16=use_bf16,
                 gradient_checkpointing=gradient_checkpointing,
                 # VTC video window
-                video_length=video_length,
-                video_stride=video_stride,
+                video_length=4 if video_length is None else video_length,
+                video_stride=2 if video_stride is None else video_stride,
+                state_dropout_prob=state_dropout_prob,
                 # Image geometry
                 image_min_area=image_min_area,
                 # Normalization
@@ -351,7 +378,7 @@ class Rldx1(Rldx1ExportMixin, Policy):
         if inferred_num_views is not None:
             self.config.num_views = inferred_num_views
 
-    def _from_hf(  # noqa: PLR6301, PLR0913, PLR0917
+    def _from_hf(  # noqa: PLR6301, PLR0913, PLR0915, PLR0917
         self,
         pretrained_name_or_path: str,
         revision: str | None,
@@ -380,8 +407,9 @@ class Rldx1(Rldx1ExportMixin, Policy):
         use_bf16: bool,  # noqa: FBT001
         gradient_checkpointing: bool,  # noqa: FBT001
         # VTC video window
-        video_length: int,
-        video_stride: int,
+        video_length: int | None,
+        video_stride: int | None,
+        state_dropout_prob: float,
         # Image geometry
         image_min_area: int | None,
         # Normalization
@@ -396,24 +424,36 @@ class Rldx1(Rldx1ExportMixin, Policy):
     ) -> tuple[Rldx1Config, dict[str, dict[str, list[float] | str | tuple]], list[Path], list[str]]:
         config_file = Path(hf_hub_download(pretrained_name_or_path, "config.json", revision=revision))  # nosec B615
         shard_files = retrieve_safetensors_shards(pretrained_name_or_path, revision=revision)
-        try:
-            stats_file = Path(hf_hub_download(pretrained_name_or_path, "processor/statistics.json", revision=revision))  # nosec B615
-        except RemoteEntryNotFoundError:
-            try:
-                stats_file = Path(hf_hub_download(pretrained_name_or_path, "statistics.json", revision=revision))  # nosec B615
-            except RemoteEntryNotFoundError as e2:
-                msg = "statistics.json not found in the root of the repo. Falling back to processor/statistics.json"
-                raise RuntimeError(msg) from e2
-        try:
-            processor_config_file = Path(
-                hf_hub_download(pretrained_name_or_path, "processor_config.json", revision=revision),  # nosec B615
-            )
-        except RemoteEntryNotFoundError:
-            processor_config_file = None
+        # RLDX-1.1 keeps processor artefacts under processor/; 1.0 FT repos keep them at the root.
+        stats_file = _download_optional(pretrained_name_or_path, "statistics.json", revision=revision)
+        if stats_file is None:
+            msg = f"statistics.json not found in {pretrained_name_or_path} (root or processor/)."
+            raise RuntimeError(msg)
+        processor_config_file = _download_optional(pretrained_name_or_path, "processor_config.json", revision=revision)
+        embodiment_id_file = _download_optional(pretrained_name_or_path, "embodiment_id.json", revision=revision)
 
         # --- parse config.json ---
         with Path(config_file).open(encoding="utf-8") as f:
-            hf_config = json.load(f)
+            raw_config = json.load(f)
+        if not isinstance(raw_config, dict):
+            msg = "config.json must contain a JSON object."
+            raise TypeError(msg)
+        hf_config = flatten_rldx_config(raw_config)
+
+        num_slots = read_num_embodiments(shard_files)
+        config_slots = hf_config.get("max_num_embodiments", Rldx1Config.max_num_embodiments)
+        if num_slots is not None and num_slots != config_slots:
+            logger.warning(
+                "config.json max_num_embodiments=%s disagrees with the weights (%d slots); using the weights.",
+                config_slots,
+                num_slots,
+            )
+            hf_config["max_num_embodiments"] = num_slots
+        hf_config["embodiment_id"] = resolve_embodiment_id(
+            embodiment_id_file,
+            embodiment_tag,
+            int(hf_config.get("max_num_embodiments", Rldx1Config.max_num_embodiments)),
+        )
 
         hf_config["base_model_path"] = pretrained_name_or_path
         hf_config["backbone_trainable_params_fp32"] = backbone_trainable_params_fp32
@@ -437,12 +477,18 @@ class Rldx1(Rldx1ExportMixin, Policy):
         hf_config["scheduler_decay_lr"] = scheduler_decay_lr
         hf_config["use_bf16"] = use_bf16
         hf_config["gradient_checkpointing"] = gradient_checkpointing
-        hf_config["video_length"] = video_length
-        hf_config["video_stride"] = video_stride
+        if video_length is not None:
+            hf_config["video_length"] = video_length
+        if video_stride is not None:
+            hf_config["video_stride"] = video_stride
+        hf_config["state_dropout_prob"] = state_dropout_prob
         hf_config["clip_outliers"] = clip_outliers
         hf_config["compress_to_fp16"] = compress_to_fp16
         hf_config["image_min_area"] = image_min_area
-        hf_config["action_horizon"] = action_horizon
+        # The checkpoint's horizon is trained in; n_action_steps only limits how many steps are executed.
+        checkpoint_horizon = hf_config.get("action_horizon")
+        if checkpoint_horizon is None or action_horizon > checkpoint_horizon:
+            hf_config["action_horizon"] = action_horizon
         hf_config["embodiment_tag"] = embodiment_tag
         hf_config["tokenizer_max_length"] = tokenizer_max_length
 
@@ -478,6 +524,9 @@ class Rldx1(Rldx1ExportMixin, Policy):
             max_state_dim=config.max_state_dim,
             max_action_dim=config.max_action_dim,
             action_horizon=config.action_horizon,
+            max_num_embodiments=config.max_num_embodiments,
+            mask_padded_action_dims=config.mask_padded_action_dims,
+            state_dropout_prob=config.state_dropout_prob,
             attn_implementation=config.attn_implementation,
             num_inference_timesteps=config.num_inference_timesteps,
             use_vlln=config.use_vlln,
@@ -496,6 +545,22 @@ class Rldx1(Rldx1ExportMixin, Policy):
             action_model_lora_target_modules=config.action_model_lora_target_modules,
             video_length=config.video_length,
             video_stride=config.video_stride,
+            use_motion=config.use_motion,
+            motion_insert_layer=config.motion_insert_layer,
+            motion_d_hid=config.motion_d_hid,
+            motion_window=tuple(config.motion_window),
+            motion_ext_chnls=tuple(config.motion_ext_chnls),
+            motion_int_chnls=tuple(config.motion_int_chnls),
+            motion_corr_func=config.motion_corr_func,
+            motion_n_encoders=config.motion_n_encoders,
+            motion_use_layerscale=config.motion_use_layerscale,
+            motion_layerscale_init=config.motion_layerscale_init,
+            motion_use_layernorm=config.motion_use_layernorm,
+            motion_use_syncbn=config.motion_use_syncbn,
+            motion_injection_point=config.motion_injection_point,
+            motion_pool_type=config.motion_pool_type,
+            motion_drop=config.motion_drop,
+            motion_int_mode=config.motion_int_mode,
         )
 
         if shard_files is not None:

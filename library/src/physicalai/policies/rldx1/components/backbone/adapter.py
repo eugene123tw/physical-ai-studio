@@ -15,7 +15,16 @@ from transformers.feature_extraction_utils import BatchFeature
 from transformers.initialization import no_init_weights
 from transformers.utils import is_torchdynamo_compiling
 
+from physicalai.policies.rldx1.components.backbone.layer_wrapper import masked_scatter_rows
 from physicalai.policies.rldx1.components.backbone.modeling_vtc import LayerWrapper, VTCQwen3Model
+
+
+def _as_int(value: torch.Tensor | int | None) -> int:
+    if value is None:
+        return 1
+    if isinstance(value, torch.Tensor):
+        return int(value.flatten()[0].item())
+    return int(value)
 
 
 class VTCQwen3VLBackbone(nn.Module):
@@ -452,6 +461,7 @@ class VTCQwen3VLBackbone(nn.Module):
         image_grid_thw = qwen_input.get("image_grid_thw")
         cache_position = qwen_input.get("cache_position")
         num_views = qwen_input.get("num_views")
+        num_frames = qwen_input.get("num_frames")
 
         if (input_ids is None) ^ (inputs_embeds is not None):
             msg = "You must specify exactly one of input_ids or inputs_embeds"
@@ -464,6 +474,8 @@ class VTCQwen3VLBackbone(nn.Module):
         image_embeds, deepstack_image_embeds = self.qwen_model.model.get_image_features(
             pixel_values,
             image_grid_thw,
+            num_frames=_as_int(num_frames),
+            num_views=_as_int(num_views),
         )
         image_embeds = torch.cat(image_embeds, dim=0).to(device, inputs_embeds.dtype)
         image_mask, _ = self.qwen_model.model.get_placeholder_mask(
@@ -471,9 +483,9 @@ class VTCQwen3VLBackbone(nn.Module):
             inputs_embeds=inputs_embeds,
             image_features=image_embeds,
         )
-        inputs_embeds = inputs_embeds.masked_scatter(image_mask, image_embeds)
-
         image_mask = image_mask[..., 0]
+        inputs_embeds = masked_scatter_rows(inputs_embeds, image_mask, image_embeds)
+
         visual_pos_masks = image_mask
         deepstack_visual_embeds = deepstack_image_embeds
 
@@ -730,6 +742,8 @@ class VTCQwen3VLBackbone(nn.Module):
             "num_views",
         ]
         filtered = {k: vl_input[k] for k in keys_to_use}
+        if "num_frames" in vl_input:
+            filtered["num_frames"] = vl_input["num_frames"]
         vl_input = BatchFeature(data=filtered)
         outputs, attention_mask, image_mask = self.forward_qwen(vl_input)
 

@@ -22,7 +22,9 @@ from physicalai.policies.rldx1.components.action_model.physics import init_physi
 from physicalai.policies.rldx1.components.action_model.physics_head import NoOpPhysicsHead, PhysicsHead
 from physicalai.policies.rldx1.components.backbone.adapter import VTCQwen3VLBackbone
 
-from .constants import ACTION_PRED, BACKBONE_FEATURES
+from .constants import ACTION_DIM_MASK, ACTION_PRED, BACKBONE_FEATURES, NOISE
+
+_STATE_MASK_TOKEN_KEY = "action_model.mask_token"  # noqa: S105 - state_dict key, not a secret
 
 
 def compute_video_window_offsets(video_length: int, video_stride: int) -> list[int]:
@@ -83,6 +85,7 @@ class RLDXActionModel(nn.Module):
         physics_loss_weight: float = 0.1,
         physics_dropout_prob: float = 0.0,
         gradient_checkpointing: bool = False,  # noqa: FBT001, FBT002
+        mask_padded_action_dims: bool = False,  # noqa: FBT001, FBT002
     ) -> None:
         """Initialize action model components (encoders, diffusion model, physics head)."""
         super().__init__()
@@ -90,6 +93,7 @@ class RLDXActionModel(nn.Module):
         self.input_embedding_dim = input_embedding_dim
         self.add_pos_embed = add_pos_embed
         self.noise_s = noise_s
+        self.mask_padded_action_dims = mask_padded_action_dims
         self.backbone_trainable_params_fp32 = backbone_trainable_params_fp32
         self.action_model_use_lora = action_model_use_lora
         self.action_model_lora_rank = action_model_lora_rank
@@ -358,6 +362,20 @@ class RLDXActionModel(nn.Module):
         backbone_output[BACKBONE_FEATURES] = backbone_features
         return backbone_output
 
+    def _action_dim_mask(self, action_input: BatchFeature | None, dtype: torch.dtype) -> torch.Tensor | None:
+        """Return the ``(B, horizon, max_action_dim)`` padded-dim mask, or ``None`` when masking is off.
+
+        Raises:
+            ValueError: If masking is on but the input carries no ``action_dim_mask``.
+        """
+        if not self.mask_padded_action_dims:
+            return None
+        mask = None if action_input is None else action_input.get(ACTION_DIM_MASK)
+        if mask is None:
+            msg = f"mask_padded_action_dims=True requires {ACTION_DIM_MASK!r} in the action input."
+            raise ValueError(msg)
+        return mask.to(dtype)
+
     def forward(  # noqa: PLR0915, PLR0914
         self,
         backbone_output: BatchFeature,
@@ -420,6 +438,11 @@ class RLDXActionModel(nn.Module):
         actions = action_input.action
         batch_size = actions.shape[0]
         noise = torch.randn(actions.shape, device=actions.device, dtype=actions.dtype)
+        action_dim_mask = self._action_dim_mask(action_input, actions.dtype)
+        if action_dim_mask is not None:
+            # Out of place: ``actions`` is the caller's batch tensor.
+            actions = actions * action_dim_mask  # noqa: PLR6104
+            noise = noise * action_dim_mask  # noqa: PLR6104
         t_raw = self.sample_time(batch_size, device=actions.device, dtype=actions.dtype)  # (B,)
 
         prefix_mask = None
@@ -575,11 +598,21 @@ class RLDXActionModel(nn.Module):
             phys_state = self.physics.prepare_inference(action_input, batch_size, device, dtype)
 
         # ─── Initial noise ──────────────────────────────────────────────────
-        actions = torch.randn(
-            size=(batch_size, horizon, self.action_dim),
-            dtype=dtype,
-            device=device,
-        )
+        # Exports take the noise as an input: OpenVINO GPU repeats in-graph random values every call.
+        noise = None if action_input is None else action_input.get(NOISE)
+        if noise is not None:
+            actions = noise.to(device=device, dtype=dtype).clone()
+        else:
+            actions = torch.randn(
+                size=(batch_size, horizon, self.action_dim),
+                dtype=dtype,
+                device=device,
+            )
+        # Upstream also masks the encoder input and each Euler update; with masked
+        # noise and velocity those products are already exact no-ops.
+        action_dim_mask = self._action_dim_mask(action_input, dtype)
+        if action_dim_mask is not None:
+            actions *= action_dim_mask
 
         # Use custom denoising timesteps if set, otherwise uniform spacing.
         if hasattr(self, "denoising_timesteps") and self.denoising_timesteps is not None:
@@ -630,6 +663,8 @@ class RLDXActionModel(nn.Module):
                 mo = _dit_forward(actions, t_scalar, t_tok)
                 ao = mo["action"] if isinstance(mo, dict) else mo
                 pred_velocity = self.action_decoder(ao, embodiment_id)[:, -horizon:]
+                if action_dim_mask is not None:
+                    pred_velocity *= action_dim_mask
                 model_output = mo
 
             # Euler step.
@@ -706,6 +741,7 @@ class Rldx1Model(Model):
         action_horizon: int = 16,
         num_inference_timesteps: int = 4,
         max_num_embodiments: int = 36,
+        mask_padded_action_dims: bool = False,  # noqa: FBT001, FBT002
         # VTC video window (see observation_delta_indices)
         video_length: int = 4,
         video_stride: int = 2,
@@ -768,10 +804,12 @@ class Rldx1Model(Model):
         motion_pool_type: str = "avg",
         motion_drop: bool = True,  # noqa: FBT001, FBT002
         motion_gradient_check: bool = False,  # noqa: FBT001, FBT002
+        motion_int_mode: str = "lite",
         cog_mode: str = "cog_only",
     ) -> None:
         """Build the RLDX backbone, action model, and optional LoRA adapters."""
-        transformers_loading_kwargs = {"trust_remote_code": True}
+        # Qwen3-VL is a native transformers architecture; no remote code is needed.
+        transformers_loading_kwargs = {"trust_remote_code": False}
         super().__init__()
 
         kwargs: dict[str, Any] = {}
@@ -799,6 +837,7 @@ class Rldx1Model(Model):
                 "motion_pool_type": motion_pool_type,
                 "motion_drop": motion_drop,
                 "motion_gradient_check": motion_gradient_check,
+                "motion_int_mode": motion_int_mode,
             }
             print(f"[motion module] Enabled with config: {kwargs['motion_config']}")
 
@@ -867,6 +906,7 @@ class Rldx1Model(Model):
             physics_loss_weight=physics_loss_weight,
             physics_dropout_prob=physics_dropout_prob,
             gradient_checkpointing=gradient_checkpointing,
+            mask_padded_action_dims=mask_padded_action_dims,
         )
 
         # Backbone (Qwen3 LLM) LoRA. Runs AFTER the action model is built
@@ -1128,7 +1168,7 @@ class Rldx1Model(Model):
         """
         return compute_video_window_offsets(self._video_length, self._video_stride)
 
-    def load_sharded_weights(self, shard_files: list[Path]) -> None:
+    def load_sharded_weights(self, shard_files: list[Path]) -> None:  # noqa: PLR0912
         """Load merged ``safetensors`` shards onto this already-built network in place.
 
         Call after ``__init__`` (backbone + action model, with LoRA already
@@ -1160,6 +1200,10 @@ class Rldx1Model(Model):
             state_dict.update(load_file(str(shard)))
 
         model_params = dict(self.named_parameters())
+
+        # Only read during training with state_dropout_prob > 0 (e.g. RLDX-1.1-FT-GR1 ships 0.5).
+        if _STATE_MASK_TOKEN_KEY not in model_params:
+            state_dict.pop(_STATE_MASK_TOKEN_KEY, None)
 
         for key in list(state_dict.keys()):
             if key in model_params:
@@ -1200,3 +1244,10 @@ class Rldx1Model(Model):
                 f"[load_sharded_weights] {len(missing)} parameter(s) not found in checkpoint "
                 f"(expected to be non-persistent buffers or fresh LoRA adapters): {missing[:5]}",
             )
+
+        # The backbone is built under no_init_weights, so a motion block absent from the
+        # checkpoint (e.g. fine-tuning RLDX-1.1-PT with motion on) must be initialized here.
+        motion_block = getattr(self.backbone.qwen_model.model.visual, "motion_block", None)
+        if motion_block is not None and any(".motion_block." in key for key in missing):
+            motion_block.initialize_weights()
+            print("[load_sharded_weights] Motion block not in checkpoint; initialized fresh weights.")

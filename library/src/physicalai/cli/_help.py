@@ -34,6 +34,7 @@ options:
   --benchmark CLASS       Benchmark class path.
   --policy POLICY         Policy class path, for example physicalai.policies.ACT.
   --ckpt_path PATH        Checkpoint file or export directory.
+  --device DEVICE         InferenceModel device (GPU, GPU.0, CPU). Default auto (OpenVINO: CPU).
   --output_dir DIR        Directory where benchmark results are written.
 
 Use --print_config with a complete command to inspect the full jsonargparse

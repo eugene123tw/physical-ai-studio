@@ -20,8 +20,10 @@ import logging
 from pathlib import Path
 
 from huggingface_hub import snapshot_download
+from safetensors import safe_open
 
 from physicalai.data.observation import Feature, FeatureType
+from physicalai.policies.rldx1.components.embodiments import EMBODIMENT_TAG_TO_PROJECTOR_INDEX
 from physicalai.policies.rldx1.constants import DEFAULT_INPUT_FEATURE_SHAPES_BY_MODEL_ID
 
 logger = logging.getLogger(__name__)
@@ -29,6 +31,9 @@ logger = logging.getLogger(__name__)
 # Only these files are pulled from a remote checkpoint repo (lib.security rule 8:
 # safetensors allowlist; no pickled ``*.bin`` / ``*.pt`` weights).
 ALLOW_PATTERNS = ["*.safetensors", "*.safetensors.index.json", "config.json"]
+
+# Per-embodiment projector weight whose leading dim is the slot count.
+_SLOT_PROBE_KEY = "action_model.action_decoder.layer1.W"
 
 
 def resolve_checkpoint_dir(
@@ -126,6 +131,66 @@ def extract_camera_names(
         return []
 
     return list(video_config.get("modality_keys", []))
+
+
+def read_num_embodiments(shard_files: list[Path]) -> int | None:
+    """Read the projector slot count from the checkpoint weights (header only).
+
+    Upstream warns that ``config.json`` can disagree with the weights, so the
+    weights are the source of truth.
+
+    Returns:
+        The leading dim of the per-embodiment action decoder, or ``None`` if the
+        tensor is not present in ``shard_files``.
+    """
+    for shard in shard_files:
+        with safe_open(str(shard), framework="pt") as f:
+            if _SLOT_PROBE_KEY in f.keys():  # noqa: SIM118
+                return int(f.get_slice(_SLOT_PROBE_KEY).get_shape()[0])
+    return None
+
+
+def resolve_embodiment_id(
+    embodiment_id_path: Path | None,
+    embodiment_tag: str,
+    max_num_embodiments: int,
+) -> int:
+    """Resolve an embodiment tag to its projector slot.
+
+    Reads the checkpoint's ``embodiment_id.json`` when present (RLDX-1.1 moved
+    ``new_embodiment`` from slot 35 to 7), else falls back to the RLDX-1.0 table.
+
+    Args:
+        embodiment_id_path: Path to ``embodiment_id.json``, or ``None``.
+        embodiment_tag: Embodiment tag to resolve.
+        max_num_embodiments: Slot count of the checkpoint projectors.
+
+    Returns:
+        Projector slot index.
+
+    Raises:
+        TypeError: If ``embodiment_id.json`` is not a ``{str: int}`` object.
+        KeyError: If the tag is unknown.
+        ValueError: If the slot is out of range for ``max_num_embodiments``.
+    """
+    table: dict[str, int] = EMBODIMENT_TAG_TO_PROJECTOR_INDEX
+    if embodiment_id_path is not None:
+        with embodiment_id_path.open(encoding="utf-8") as f:
+            raw = json.load(f)
+        if not isinstance(raw, dict) or not all(
+            isinstance(k, str) and isinstance(v, int) and not isinstance(v, bool) for k, v in raw.items()
+        ):
+            msg = "embodiment_id.json must map embodiment tags to integer slots."
+            raise TypeError(msg)
+        table = raw
+    if embodiment_tag not in table:
+        msg = f"Unknown embodiment tag {embodiment_tag!r}; known tags: {sorted(table)}"
+        raise KeyError(msg)
+    slot = table[embodiment_tag]
+    if not 0 <= slot < max_num_embodiments:
+        msg = f"Embodiment slot {slot} for {embodiment_tag!r} is out of range for {max_num_embodiments} slots."
+        raise ValueError(msg)
+    return slot
 
 
 def get_default_input_features_for_model_id(model_id: str | None) -> dict[str, Feature] | None:

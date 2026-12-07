@@ -3,10 +3,108 @@
 # Vendored from RLWRLD/RLDX-1 (Apache-2.0)
 """RLDX network configuration dataclass."""
 
+from collections.abc import Mapping
 from dataclasses import dataclass, field
-from typing import Literal
+from typing import Any, Literal
 
 from physicalai.config import Config
+
+# Nested v2 feature blocks: v2 key -> (flat on/off flag, flat key prefix, sub-fields).
+_V2_FEATURES: dict[str, tuple[str, str, tuple[str, ...]]] = {
+    "motion": (
+        "use_motion",
+        "motion_",
+        (
+            "insert_layer",
+            "d_hid",
+            "window",
+            "ext_chnls",
+            "int_chnls",
+            "corr_func",
+            "n_encoders",
+            "use_layerscale",
+            "layerscale_init",
+            "use_layernorm",
+            "use_syncbn",
+            "injection_point",
+            "pool_type",
+            "drop",
+            "gradient_check",
+        ),
+    ),
+    "action_model_lora": (
+        "action_model_use_lora",
+        "action_model_lora_",
+        ("rank", "alpha", "dropout", "target_modules"),
+    ),
+    "backbone_lora": (
+        "backbone_use_lora",
+        "backbone_lora_",
+        ("rank", "alpha", "dropout", "num_layers", "target_modules"),
+    ),
+}
+_V2_UNSUPPORTED_FEATURES = ("memory", "physics")
+_TUPLE_FIELDS = frozenset({"motion_window", "motion_ext_chnls", "motion_int_chnls"})
+
+
+def _optional_mapping(raw: Mapping[str, Any], key: str) -> Mapping[str, Any] | None:
+    value = raw.get(key)
+    if value is not None and not isinstance(value, Mapping):
+        msg = f"config.json field {key!r} must be an object or null, got {type(value).__name__}"
+        raise TypeError(msg)
+    return value
+
+
+def flatten_rldx_config(hf_config: Mapping[str, Any]) -> dict[str, Any]:
+    """Map an upstream RLDX ``config.json`` onto flat :class:`Rldx1Config` field names.
+
+    RLDX-1.0 configs (no ``format_version``) are already flat and are returned as a
+    copy; their missing ``max_num_embodiments`` / ``mask_padded_action_dims`` keep
+    the 1.0 defaults (36 slots, unmasked). RLDX-1.1 configs (``format_version: 2``)
+    nest ``image``, ``motion``, LoRA, ``memory`` and ``physics`` blocks.
+
+    Args:
+        hf_config: Parsed ``config.json``.
+
+    Returns:
+        A flat dict suitable for ``Rldx1Config.from_dict(..., strict=False)``.
+
+    Raises:
+        ValueError: On an unknown ``format_version`` or a 1.1 feature Studio does
+            not support (``memory``, ``physics``, ``image.crop_fraction``).
+    """
+    version = hf_config.get("format_version", 1)
+    if version == 1:
+        return dict(hf_config)
+    if version != 2:  # noqa: PLR2004
+        msg = f"Unsupported RLDX config format_version {version!r}; expected 1 or 2."
+        raise ValueError(msg)
+
+    flat = {k: v for k, v in hf_config.items() if k not in {"format_version", "image", "augmentation"}}
+
+    image = _optional_mapping(hf_config, "image") or {}
+    if image.get("crop_fraction") is not None:
+        msg = "RLDX config image.crop_fraction is not supported by Studio (eval-time center crop)."
+        raise ValueError(msg)
+    for key in ("max_area", "resize_m"):
+        if key in image:
+            flat[f"image_{key}"] = image[key]
+
+    for name in _V2_UNSUPPORTED_FEATURES:
+        if _optional_mapping(hf_config, name) is not None:
+            msg = f"RLDX config {name!r} is enabled; Studio does not support it."
+            raise ValueError(msg)
+        flat.pop(name, None)
+
+    for name, (flag, prefix, fields) in _V2_FEATURES.items():
+        block = _optional_mapping(hf_config, name)
+        flat.pop(name, None)
+        flat[flag] = block is not None
+        for sub in fields:
+            if block is not None and sub in block:
+                key = f"{prefix}{sub}"
+                flat[key] = tuple(block[sub]) if key in _TUPLE_FIELDS else block[sub]
+    return flat
 
 
 @dataclass
@@ -100,6 +198,8 @@ class Rldx1Config(Config):
     hidden_size: int = 1024
     input_embedding_dim: int = 1536
     general_embodiment_train_ratio: float = 0
+    # Zero padded action dims inside flow matching (RLDX-1.1); 1.0 checkpoints are unmasked.
+    mask_padded_action_dims: bool = False
     add_pos_embed: bool = True
     attn_dropout: float = 0.2
     use_vlln: bool = False

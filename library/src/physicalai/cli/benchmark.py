@@ -65,6 +65,12 @@ def build_parser() -> ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--device",
+        type=str,
+        default="auto",
+        help="InferenceModel device, e.g. GPU, GPU.0, CPU. 'auto' lets the backend choose (OpenVINO: CPU).",
+    )
+    parser.add_argument(
         "--output_dir",
         type=str,
         default="./results/benchmark",
@@ -86,7 +92,7 @@ def run(parser: ArgumentParser, cfg: Namespace) -> int:
     configure_console_logging()
     instantiated = cast("Namespace", parser.instantiate(Namespace(benchmark=cfg.benchmark)))
     benchmark = instantiated.benchmark
-    policy, device = load_policy(cfg.policy, cfg.ckpt_path)
+    policy, device = load_policy(cfg.policy, cfg.ckpt_path, cfg.device)
 
     logger.info("Benchmark: %s", benchmark)
     logger.info("Policy: %s", type(policy).__name__)

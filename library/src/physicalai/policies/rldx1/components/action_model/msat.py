@@ -5,6 +5,7 @@
 """MSAT: Multi-Stream Action Transformer (top-level orchestrator)."""
 
 import logging
+import math
 from collections.abc import Callable
 from typing import Any
 
@@ -39,6 +40,8 @@ class MSAT(nn.Module):
     shared_single_mod_proj: nn.Linear | nn.Identity
     rope_embedder: RoPEEmbedder1D | nn.Identity
     vl_proj_to_sa: nn.Linear | nn.Identity
+    # Scale of the VL rows in the single-stream residual stream; set only by the f16 export rescale.
+    vl_row_scale: float = 1.0
 
     def __init__(  # noqa: PLR0913, PLR0912, PLR0915, PLR0917
         self,
@@ -873,6 +876,14 @@ class MSAT(nn.Module):
             else:
                 x = torch.cat([vl_projected, sa], dim=1)
 
+            # Before the RoPE ids: under tracing, their in-place ``current_idx +=`` also bumps n_vl_for_single.
+            row_scale = None
+            if not math.isclose(self.vl_row_scale, 1.0):
+                row_scale = torch.cat([
+                    x.new_full((n_vl_for_single, 1), self.vl_row_scale),
+                    x.new_ones((x.shape[1] - n_vl_for_single, 1)),
+                ])
+
             # Single Stream Blocks
             pe_single = None
             if self.use_rope:
@@ -963,6 +974,7 @@ class MSAT(nn.Module):
                         time_token=time_token if has_time_token else None,
                         block_idx=_block_idx,
                         attn_mask=single_attn_mask,
+                        row_scale=row_scale,
                     )
 
                 x = self._apply_checkpoint(_run_single, x)

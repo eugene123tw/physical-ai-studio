@@ -22,6 +22,29 @@ def compress_weights_openvino_int8_sym(model_path: str) -> None:
 
     Args:
         model_path: Path to the exported OpenVINO IR model (``.xml`` file).
+    """
+    _compress_weights_openvino(model_path, "INT8_SYM")
+
+
+def compress_weights_openvino_int8_asym(model_path: str) -> None:
+    """Compress an exported OpenVINO model to INT8 asymmetric weights.
+
+    Same as :func:`compress_weights_openvino_int8_sym` with ``INT8_ASYM`` mode:
+    per-channel weights with a zero point. Slightly slower than symmetric, but
+    closer to the original model (e.g. RLDX-1.1 open-loop action error).
+
+    Args:
+        model_path: Path to the exported OpenVINO IR model (``.xml`` file).
+    """
+    _compress_weights_openvino(model_path, "INT8_ASYM")
+
+
+def _compress_weights_openvino(model_path: str, mode: str) -> None:
+    """Compress an OpenVINO IR in place with ``nncf.compress_weights``.
+
+    Args:
+        model_path: Path to the exported OpenVINO IR model (``.xml`` file).
+        mode: ``nncf.CompressWeightsMode`` member name.
 
     Raises:
         ImportError: If ``nncf`` is not installed.
@@ -34,7 +57,7 @@ def compress_weights_openvino_int8_sym(model_path: str) -> None:
 
     import openvino  # noqa: PLC0415
 
-    logger.info("Compressing weights to INT8_SYM: %s", model_path)
+    logger.info("Compressing weights to %s: %s", mode, model_path)
 
     xml_path = Path(model_path)
     bin_path = xml_path.with_suffix(".bin")
@@ -42,7 +65,7 @@ def compress_weights_openvino_int8_sym(model_path: str) -> None:
     core = openvino.Core()
     ov_model = core.read_model(str(xml_path))
 
-    compressed_model = nncf.compress_weights(ov_model, mode=nncf.CompressWeightsMode.INT8_SYM)
+    compressed_model = nncf.compress_weights(ov_model, mode=getattr(nncf.CompressWeightsMode, mode))
 
     # Stage the compressed model in a temp dir on the *same filesystem* as the export
     # (the parent directory) so the final swap can be an atomic ``Path.replace``. Using the
@@ -63,4 +86,4 @@ def compress_weights_openvino_int8_sym(model_path: str) -> None:
         tmp_xml.replace(xml_path)
         tmp_bin.replace(bin_path)
 
-    logger.info("INT8_SYM weight compression complete: %s", model_path)
+    logger.info("%s weight compression complete: %s", mode, model_path)

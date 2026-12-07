@@ -53,6 +53,7 @@ if TYPE_CHECKING:
     from physicalai.policies.rldx1.config import Rldx1Config
     from physicalai.policies.rldx1.model import Rldx1Model
 
+ACTION_DIM_MASK = rldx1_constants.ACTION_DIM_MASK
 ACTION_PRED = rldx1_constants.ACTION_PRED
 ATTENTION_MASK = rldx1_constants.ATTENTION_MASK
 BACKBONE_FEATURES = rldx1_constants.BACKBONE_FEATURES
@@ -121,6 +122,15 @@ class GraphSafeRldx1Model(nn.Module):
         self._action_model = model.action_model
 
         self.register_buffer("embodiment_id", embodiment_id.clone())
+        # The action width is fixed per artifact, so the padded-dim mask is a constant.
+        action_dim_mask = torch.zeros(
+            1,
+            self._action_model.action_horizon,
+            self._action_model.action_dim,
+            device=embodiment_id.device,
+        )
+        action_dim_mask[..., :output_action_dim] = 1
+        self.register_buffer("action_dim_mask", action_dim_mask)
 
     def restore(self) -> None:
         """Undo in-place submodule swaps so the trained model is left intact."""
@@ -150,8 +160,9 @@ class GraphSafeRldx1Model(nn.Module):
             key: value.to(dtype) if torch.is_tensor(value) and torch.is_floating_point(value) else value
             for key, value in batch.items()
         }
-        # Inject the baked embodiment_id (dropped from the graph inputs).
+        # Inject the baked embodiment_id and action_dim_mask (not graph inputs).
         cast_batch[EMBODIMENT_ID] = cast("torch.Tensor", self.embodiment_id)
+        cast_batch[ACTION_DIM_MASK] = cast("torch.Tensor", self.action_dim_mask)
 
         # A mask-free backbone_output skips the eager get_action's
         # ``encoder_attention_mask.all()`` guard (None short-circuits); an

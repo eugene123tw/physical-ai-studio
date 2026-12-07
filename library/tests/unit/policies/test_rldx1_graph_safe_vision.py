@@ -87,3 +87,104 @@ def test_graph_safe_vision_restore(tiny_vision_model) -> None:  # noqa: ANN001
 
     gs.restore()
     assert [blk.attn for blk in model.blocks] == original_attns
+
+
+def test_graph_safe_vision_mixed_grids_match_eager(tiny_vision_model) -> None:  # noqa: ANN001
+    """Images of different sizes take the per-image SDPA fallback and still match eager."""
+    model, config = tiny_vision_model
+    grid_thw = torch.tensor([[1, 4, 4], [1, 4, 8]], dtype=torch.long)
+    pixel_values = _make_pixel_values(config, grid_thw)
+
+    with torch.no_grad():
+        eager_feat, _ = model(pixel_values, grid_thw)
+        gs = GraphSafeQwen3VLVisionModel(model, grid_thw)
+        gs_feat, _ = gs(pixel_values)
+        gs.restore()
+
+    torch.testing.assert_close(gs_feat, eager_feat, atol=1e-5, rtol=1e-4)
+
+
+def test_graph_safe_vision_attention_is_split_and_batched(tiny_vision_model, monkeypatch) -> None:  # noqa: ANN001
+    """Equal-size images run one 4D SDPA per block, fed by separate q / k / v projections."""
+    model, config = tiny_vision_model
+    grid_thw = torch.tensor([[1, 4, 4]] * 3, dtype=torch.long)
+    pixel_values = _make_pixel_values(config, grid_thw)
+    shapes: list[torch.Size] = []
+    sdpa = torch.nn.functional.scaled_dot_product_attention
+
+    def recording_sdpa(query: torch.Tensor, *args: object, **kwargs: object) -> torch.Tensor:
+        shapes.append(query.shape)
+        return sdpa(query, *args, **kwargs)
+
+    gs = GraphSafeQwen3VLVisionModel(model, grid_thw)
+    monkeypatch.setattr(torch.nn.functional, "scaled_dot_product_attention", recording_sdpa)
+    with torch.no_grad():
+        gs_feat, _ = gs(pixel_values)
+    gs.restore()
+    monkeypatch.undo()
+
+    # Reference without batching: eager attention runs one image at a time.
+    config._attn_implementation = "eager"  # noqa: SLF001
+    try:
+        with torch.no_grad():
+            expected, _ = model(pixel_values, grid_thw)
+    finally:
+        config._attn_implementation = "sdpa"  # noqa: SLF001
+    torch.testing.assert_close(gs_feat, expected, atol=1e-5, rtol=1e-4)
+
+    attn = GraphSafeQwen3VLVisionAttention(model.blocks[0].attn, [16] * 3, 16)
+    assert attn.qkv_split is not None
+    assert len(attn.qkv_split) == 3
+    assert shapes == [torch.Size([3, config.num_heads, 16, config.hidden_size // config.num_heads])] * config.depth
+
+
+def test_graph_safe_vision_with_motion_matches_eager() -> None:
+    """The motion block runs in the graph-safe path with static ints and matches eager."""
+    try:
+        from transformers.models.qwen3_vl.configuration_qwen3_vl import Qwen3VLVisionConfig
+
+        from physicalai.policies.rldx1.components.backbone.modeling_qwen3_vl import Qwen3VLVisionModel
+    except Exception as exc:  # noqa: BLE001 - version drift / import failure -> skip
+        pytest.skip(f"Qwen3VL vision model unavailable: {exc}")
+
+    config = Qwen3VLVisionConfig(
+        depth=2,
+        hidden_size=32,
+        intermediate_size=64,
+        num_heads=4,
+        in_channels=3,
+        patch_size=4,
+        spatial_merge_size=2,
+        temporal_patch_size=2,
+        out_hidden_size=16,
+        num_position_embeddings=64,
+        deepstack_visual_indexes=[1],
+    )
+    config._attn_implementation = "sdpa"  # noqa: SLF001
+    config.use_motion = True
+    config.motion_insert_layer = 0
+    config.motion_d_hid = 8
+    config.motion_window = (3, 3, 3)
+    config.motion_ext_chnls = (8,)
+    config.motion_int_chnls = (8, 8, 8)
+    config.motion_use_layernorm = True
+    torch.manual_seed(0)
+    model = Qwen3VLVisionModel(config).eval()
+    assert model.motion_block is not None
+
+    num_frames, num_views = 2, 2
+    grid_thw = torch.tensor([[1, 4, 4]] * (num_frames * num_views), dtype=torch.long)
+    pixel_values = _make_pixel_values(config, grid_thw)
+    with torch.no_grad():
+        eager_feat, _ = model(pixel_values, grid_thw, num_frames=num_frames, num_views=num_views)
+        no_motion = model.motion_block
+        model.motion_block = None
+        plain_feat, _ = model(pixel_values, grid_thw)
+        model.motion_block = no_motion
+
+        gs = GraphSafeQwen3VLVisionModel(model, grid_thw, num_frames=num_frames, num_views=num_views)
+        gs_feat, _ = gs(pixel_values)
+        gs.restore()
+
+    assert not torch.allclose(eager_feat, plain_feat)
+    torch.testing.assert_close(gs_feat, eager_feat, atol=1e-5, rtol=1e-4)

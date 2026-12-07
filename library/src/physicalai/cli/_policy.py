@@ -13,12 +13,14 @@ from typing import Any
 logger = logging.getLogger(__name__)
 
 
-def load_policy(policy_path: str, ckpt_path: str | None) -> tuple[Any, str]:
+def load_policy(policy_path: str, ckpt_path: str | None, device: str = "auto") -> tuple[Any, str]:
     """Load a policy from a class path and optional checkpoint.
 
     Args:
         policy_path: Fully qualified policy class path.
         ckpt_path: Path to checkpoint file or export directory.
+        device: ``InferenceModel`` device (e.g. ``"GPU"``, ``"CPU"``).
+            ``"auto"`` lets the backend pick (OpenVINO picks CPU).
 
     Returns:
         Tuple of instantiated policy and selected device string.
@@ -45,7 +47,7 @@ def load_policy(policy_path: str, ckpt_path: str | None) -> tuple[Any, str]:
         if not ckpt_path:
             msg = "InferenceModel requires --ckpt_path pointing to export directory"
             raise ValueError(msg)
-        policy = InferenceModel(ckpt_path)
+        policy = InferenceModel(ckpt_path, device=device)
         return policy, policy.device
 
     device = get_available_device()

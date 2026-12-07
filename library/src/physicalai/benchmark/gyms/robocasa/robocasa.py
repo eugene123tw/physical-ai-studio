@@ -65,6 +65,10 @@ class RoboCasaBenchmark(Benchmark):
             different field order.
         action_order: Forwarded to each ``RoboCasaGym``, analogous to
             `state_order` but for the flat action vector.
+        backend: Simulator release, ``"v1"`` (robocasa v1.0, default) or
+            ``"kitchen"`` (GR00T RoboCasa Kitchen fork, for GR00T / RLDX-1
+            ``FT-ROBOCASA`` parity). ``"kitchen"`` takes explicit task
+            names, or ``"kitchen24"`` for the 24-task set.
 
     Example:
         >>> # Full atomic_seen benchmark
@@ -92,6 +96,7 @@ class RoboCasaBenchmark(Benchmark):
         split: str | None = None,
         state_order: FieldOrder | None = None,
         action_order: FieldOrder | None = None,
+        backend: str = "v1",
     ) -> None:
         """Initialize RoboCasa benchmark with task group configuration."""
         self.task = task
@@ -100,6 +105,7 @@ class RoboCasaBenchmark(Benchmark):
         self.split = split
         self.state_order = state_order
         self.action_order = action_order
+        self.backend = backend
 
         # Create gyms for the task group
         gyms = self._create_gyms()
@@ -133,16 +139,21 @@ class RoboCasaBenchmark(Benchmark):
         Raises:
             ValueError: If ``self.task`` is empty.
         """
-        from physicalai.gyms import RoboCasaSplit, RoboCasaTaskGroup, create_robocasa_gyms  # noqa: PLC0415
+        from physicalai.gyms import RoboCasaBackend, RoboCasaSplit, RoboCasaTaskGroup, create_robocasa_gyms  # noqa: PLC0415
+        from physicalai.gyms.robocasa import KITCHEN_TASKS  # noqa: PLC0415
 
+        backend = RoboCasaBackend(self.backend)
         tasks: RoboCasaTaskGroup | list[str]
-        try:
-            tasks = RoboCasaTaskGroup(self.task)
-        except ValueError:
-            tasks = [t.strip() for t in self.task.split(",") if t.strip()]
-            if not tasks:
-                msg = "`task` must contain at least one RoboCasa task name."
-                raise ValueError(msg) from None
+        if backend == RoboCasaBackend.KITCHEN and self.task == "kitchen24":
+            tasks = list(KITCHEN_TASKS)
+        else:
+            try:
+                tasks = RoboCasaTaskGroup(self.task)
+            except ValueError:
+                tasks = [t.strip() for t in self.task.split(",") if t.strip()]
+                if not tasks:
+                    msg = "`task` must contain at least one RoboCasa task name."
+                    raise ValueError(msg) from None
 
         gyms = create_robocasa_gyms(
             tasks=tasks,
@@ -151,6 +162,7 @@ class RoboCasaBenchmark(Benchmark):
             split=RoboCasaSplit(self.split) if self.split is not None else None,
             state_order=self.state_order,
             action_order=self.action_order,
+            backend=backend,
         )
         for gym in gyms:
             gym.task_id = gym.task  # type: ignore[attr-defined]
@@ -159,4 +171,7 @@ class RoboCasaBenchmark(Benchmark):
 
     def __repr__(self) -> str:
         """Return string representation."""
-        return f"RoboCasaBenchmark(task={self.task!r}, num_episodes={self.num_episodes}, max_steps={self.max_steps})"
+        return (
+            f"RoboCasaBenchmark(task={self.task!r}, backend={self.backend!r}, "
+            f"num_episodes={self.num_episodes}, max_steps={self.max_steps})"
+        )

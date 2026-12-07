@@ -170,6 +170,7 @@ def _rldx1_train_loss(action_is_pad: torch.Tensor) -> float:
         add_pos_embed=False,
         model=lambda **_kwargs: torch.zeros(BATCH, CHUNK + 1, 1),
         action_decoder=lambda *_args: predicted_velocity,
+        _action_dim_mask=lambda *_args: None,
         physics=SimpleNamespace(
             prepare_train=lambda *_args: (None, None, None),
             compute_loss=lambda *_args: None,

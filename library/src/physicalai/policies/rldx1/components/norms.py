@@ -8,6 +8,19 @@ import torch
 from torch import nn
 
 
+class Fp32BuffersModule(nn.Module):
+    """Keeps floating buffers (RoPE tables) in fp32 across dtype casts; bf16 rounding shifts positions."""
+
+    def _apply(self, fn, recurse=True):  # noqa: ANN001, ANN202, FBT002
+        exact = {name: buf for name, buf in self._buffers.items() if buf is not None and buf.is_floating_point()}
+        super()._apply(fn, recurse)
+        for name, buf in exact.items():
+            applied = self._buffers[name]
+            device = buf.device if applied is None else applied.device
+            self._buffers[name] = buf.to(device=device, dtype=torch.float32)
+        return self
+
+
 class RMSNorm(nn.Module):
     """Root Mean Square Layer Normalization.
 

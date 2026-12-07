@@ -5,7 +5,7 @@
 """Graph-safe unified Qwen3-VL backbone (vision + glue + LLM) for export.
 
 Ports ``rldx/inference/backbone/model/graph_safe_qwen3vl_backbone_model.py``
-from RLWRLD/RLDX-1 for the v1 export path (no motion / memory / RTC).
+from RLWRLD/RLDX-1 for the export path (motion in the vision encoder; no memory / RTC).
 
 Composes :class:`GraphSafeQwen3VLVisionModel` and
 :class:`GraphSafeQwen3VLTextModel` with the embedding / image-scatter /
@@ -22,6 +22,7 @@ from torch import nn
 
 from physicalai.policies.rldx1.components.backbone.graph_safe_text import GraphSafeQwen3VLTextModel
 from physicalai.policies.rldx1.components.backbone.graph_safe_vision import GraphSafeQwen3VLVisionModel
+from physicalai.policies.rldx1.components.backbone.layer_wrapper import masked_scatter_rows
 
 _PIXEL_VALUES_FLAT_NDIM = 3
 
@@ -68,7 +69,12 @@ class GraphSafeQwen3VLBackbone(nn.Module):
         self.cog_mode = str(backbone_any.cog_mode)
         static_num_views = int(num_views.item()) if isinstance(num_views, torch.Tensor) else int(num_views)
 
-        self.gs_visual = GraphSafeQwen3VLVisionModel(inner.visual, image_grid_thw)
+        self.gs_visual = GraphSafeQwen3VLVisionModel(
+            inner.visual,
+            image_grid_thw,
+            num_frames=int(config.video_length),
+            num_views=static_num_views,
+        )
         self.gs_text = GraphSafeQwen3VLTextModel(
             inner.language_model,
             input_ids,
@@ -90,10 +96,11 @@ class GraphSafeQwen3VLBackbone(nn.Module):
             self.static_cog_emb = None
 
     def restore(self) -> None:
-        """Undo the vision encoder's in-place attention swap."""
+        """Undo the vision and text in-place attention swaps."""
         self.gs_visual.restore()
+        self.gs_text.restore()
 
-    def forward(  # noqa: PLR0914
+    def forward(
         self,
         input_ids: torch.Tensor,
         position_ids: torch.Tensor,
@@ -124,8 +131,7 @@ class GraphSafeQwen3VLBackbone(nn.Module):
         image_emb = image_emb.to(dtype=dtype)
 
         token_emb = cast("torch.Tensor", embed_tokens(input_ids))
-        image_mask_3d = image_mask_2d.unsqueeze(-1).expand_as(token_emb)
-        token_emb = token_emb.masked_scatter(image_mask_3d, image_emb)
+        token_emb = masked_scatter_rows(token_emb, image_mask_2d, image_emb)
 
         if self.n_cog_tokens > 0 and self.static_cog_emb is not None:
             meta = self.static_cog_emb.to(dtype).unsqueeze(0).expand(token_emb.size(0), -1, -1)
@@ -135,7 +141,7 @@ class GraphSafeQwen3VLBackbone(nn.Module):
 
         deepstack_add = None
         if len(deepstack_features) > 0:
-            batch, length_full, dim = full_emb.shape
+            batch = full_emb.shape[0]
             vis_mask_full = torch.cat(
                 [
                     image_mask_2d,
@@ -143,11 +149,10 @@ class GraphSafeQwen3VLBackbone(nn.Module):
                 ],
                 dim=1,
             )
-            vis_mask_full_3d = vis_mask_full.unsqueeze(-1).expand(batch, length_full, dim)
-            ds_list = []
-            for ds_feat in deepstack_features:
-                ds_full = torch.zeros_like(full_emb).masked_scatter(vis_mask_full_3d, ds_feat.to(dtype))
-                ds_list.append(ds_full)
+            ds_list = [
+                masked_scatter_rows(torch.zeros_like(full_emb), vis_mask_full, ds_feat.to(dtype))
+                for ds_feat in deepstack_features
+            ]
             deepstack_add = torch.stack(ds_list, dim=0)  # (N_ds, B, L_full, D)
 
         lm_out = self.gs_text(

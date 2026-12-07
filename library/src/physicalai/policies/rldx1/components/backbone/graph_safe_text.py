@@ -24,14 +24,79 @@ no data-dependent mask is built.
 
 from __future__ import annotations
 
+import sys
 from typing import Any, cast
 
 import torch
 from torch import nn
+from torch.nn import functional
 from transformers.modeling_outputs import BaseModelOutputWithPast
 
 _POSITION_IDS_NDIM_2D = 2
 _MROPE_AXES = 3
+
+
+class GraphSafeQwen3VLTextAttention(nn.Module):
+    """Text self-attention as one 4D SDPA with an additive float mask.
+
+    OpenVINO GPU runs ``ScaledDotProductAttention`` fused only for 4D inputs with a
+    non-boolean mask. transformers' SDPA wrapper passes ``enable_gqa=True`` on some
+    torch builds (always on XPU), which traces to a 5D attention that the GPU plugin
+    decomposes into MatMul + Softmax; expanding the KV heads keeps it 4D.
+    """
+
+    def __init__(self, attn: nn.Module) -> None:
+        """Wrap a ``Qwen3VLTextAttention``, sharing its projections and norms by reference.
+
+        Args:
+            attn: Wrapped eager text attention module.
+        """
+        super().__init__()
+        attn_any = cast("Any", attn)
+        self.q_proj = cast("nn.Module", attn_any.q_proj)
+        self.k_proj = cast("nn.Module", attn_any.k_proj)
+        self.v_proj = cast("nn.Module", attn_any.v_proj)
+        self.o_proj = cast("nn.Module", attn_any.o_proj)
+        self.q_norm = cast("nn.Module", attn_any.q_norm)
+        self.k_norm = cast("nn.Module", attn_any.k_norm)
+        self.head_dim = int(attn_any.head_dim)
+        self.num_key_value_groups = int(attn_any.num_key_value_groups)
+        self.scaling = float(attn_any.scaling)
+        self._apply_rope = sys.modules[type(attn).__module__].apply_rotary_pos_emb
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        position_embeddings: tuple[torch.Tensor, torch.Tensor],
+        attention_mask: torch.Tensor | None = None,
+        **_kwargs: object,
+    ) -> tuple[torch.Tensor, None]:
+        """Run causal self-attention with the given additive mask.
+
+        Returns:
+            ``(attn_output, None)``, matching the eager attention's return value.
+        """
+        input_shape = hidden_states.shape[:-1]
+        hidden_shape = (*input_shape, -1, self.head_dim)
+        query = self.q_norm(self.q_proj(hidden_states).view(hidden_shape)).transpose(1, 2)
+        key = self.k_norm(self.k_proj(hidden_states).view(hidden_shape)).transpose(1, 2)
+        value = self.v_proj(hidden_states).view(hidden_shape).transpose(1, 2)
+        cos, sin = position_embeddings
+        query, key = self._apply_rope(query, key, cos, sin)
+        if self.num_key_value_groups > 1:
+            key = key.repeat_interleave(self.num_key_value_groups, dim=1)
+            value = value.repeat_interleave(self.num_key_value_groups, dim=1)
+        attn_output = functional.scaled_dot_product_attention(
+            query,
+            key,
+            value,
+            attn_mask=attention_mask,
+            dropout_p=0.0,
+            scale=self.scaling,
+            is_causal=attention_mask is None and query.shape[2] > 1,
+        )
+        attn_output = attn_output.transpose(1, 2).reshape(*input_shape, -1).contiguous()
+        return self.o_proj(attn_output), None
 
 
 def _compute_fa_kwargs(seq_len: int, device: torch.device) -> tuple[torch.Tensor, int]:
@@ -100,6 +165,7 @@ class GraphSafeQwen3VLTextModel(nn.Module):
       - ``LayerWrapper`` compression (``torch.nonzero`` + ``.item()``) -> static
         begin/end slice with a mean cognition token.
       - causal-mask construction -> ``attention_mask=None`` (SDPA ``is_causal``).
+      - transformers SDPA wrapper -> :class:`GraphSafeQwen3VLTextAttention` (4D, no GQA).
     """
 
     def __init__(
@@ -157,6 +223,20 @@ class GraphSafeQwen3VLTextModel(nn.Module):
         post_cu, self.post_max_seqlen = _compute_fa_kwargs(length_post, device)
         nn.Module.register_buffer(self, "pre_cu_seqlens", pre_cu)
         nn.Module.register_buffer(self, "post_cu_seqlens", post_cu)
+
+        # Swap each layer's attention in place (SDPA path only); keep originals for restore().
+        self._orig_attns: list[tuple[nn.Module, nn.Module]] = []
+        if attn_impl != "flash_attention_2":
+            for layer in cast("Any", text_model).layers:
+                inner = layer.layer if hasattr(layer, "layer") else layer
+                self._orig_attns.append((inner, inner.self_attn))
+                inner.self_attn = GraphSafeQwen3VLTextAttention(inner.self_attn)
+
+    def restore(self) -> None:
+        """Reinstate the original attention modules (undo the in-place swap)."""
+        for inner, attn in self._orig_attns:
+            cast("Any", inner).self_attn = attn
+        self._orig_attns = []
 
     def forward(  # noqa: PLR0914
         self,

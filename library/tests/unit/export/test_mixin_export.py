@@ -916,13 +916,20 @@ class TestPostExportHooks:
             with pytest.raises(ImportError, match="physicalai-train\\[nncf\\]"):
                 compress_weights_openvino_int8_sym(tmp_path / "model.xml")
 
-    def test_hook_calls_compress_weights_int8_sym(self, tmp_path):
-        """Test that hook calls nncf.compress_weights with INT8_SYM mode."""
+    @pytest.mark.parametrize(
+        ("hook_name", "mode"),
+        [
+            ("compress_weights_openvino_int8_sym", "INT8_SYM"),
+            ("compress_weights_openvino_int8_asym", "INT8_ASYM"),
+        ],
+    )
+    def test_hook_calls_compress_weights(self, tmp_path, hook_name, mode):
+        """Test that each hook calls nncf.compress_weights with its mode."""
 
-        from physicalai.export.hooks import compress_weights_openvino_int8_sym
+        from physicalai.export import hooks
 
         mock_nncf = MagicMock()
-        mock_nncf.CompressWeightsMode.INT8_SYM = "int8_sym"
+        setattr(mock_nncf.CompressWeightsMode, mode, mode.lower())
         mock_compressed = MagicMock()
         mock_nncf.compress_weights.return_value = mock_compressed
 
@@ -941,10 +948,10 @@ class TestPostExportHooks:
         model_path = tmp_path / "model.xml"
 
         with patch.dict("sys.modules", {"nncf": mock_nncf, "openvino": mock_ov}):
-            compress_weights_openvino_int8_sym(model_path)
+            getattr(hooks, hook_name)(model_path)
 
         mock_ov.Core.return_value.read_model.assert_called_once_with(str(model_path))
-        mock_nncf.compress_weights.assert_called_once_with(mock_model, mode="int8_sym")
+        mock_nncf.compress_weights.assert_called_once_with(mock_model, mode=mode.lower())
 
         # The model is saved to a staged temp path (not the final path), then swapped
         # atomically into place. Assert on the staged call and the final placement.

@@ -1,0 +1,42 @@
+# =============================================================================
+# RoboCasa Kitchen (GR00T fork) Benchmark Evaluation Configuration
+# =============================================================================
+# The 24-task RoboCasa Kitchen benchmark used for the GR00T / RLDX-1
+# `FT-ROBOCASA` numbers. It runs the GR00T Kitchen fork of robocasa
+# (squarefk/robocasa 0.2.0), NOT robocasa v1.0 (`robocasa.yaml`): kitchens,
+# fixtures and objects differ, so scores across the two are not comparable.
+#
+# Scenes match upstream: the fork's fixed layout/style pairs and object
+# split "B", and with `seed: 42` episode i reproduces upstream video
+# `env{i % 5}-episode_{i // 5}` (5 lanes, seed (42 + lane) * 1e5 + k - 1).
+# Upstream evaluates 50 episodes per task with 16-step action chunks,
+# 720 steps per episode (1000 for OpenDoubleDoor).
+#
+# Usage:
+#   MUJOCO_GL=egl physicalai benchmark --config configs/benchmark/robocasa_kitchen.yaml \
+#       --policy physicalai.policies.Rldx1 --ckpt_path <checkpoint_or_export>
+#
+# Install into a dedicated venv (cannot share one with robocasa v1.0):
+#   uv venv .venv-robocasa-kitchen --python 3.12
+#   source .venv-robocasa-kitchen/bin/activate
+#   uv sync --active --extra cu132       # or --extra cpu / --extra xpu
+#   bash library/scripts/benchmark/install_robocasa_kitchen.sh
+# =============================================================================
+
+benchmark:
+  class_path: physicalai.benchmark.gyms.RoboCasaBenchmark
+  init_args:
+    backend: kitchen
+    # "kitchen24" = all 24 tasks; or a comma-separated subset, e.g. "TurnOnSinkFaucet,OpenDrawer".
+    task: kitchen24
+    num_episodes: 50
+    # null = 720 steps (1000 for OpenDoubleDoor).
+    max_steps: null
+    seed: 42
+    # The Kitchen fork only renders 256x256.
+    observation_height: 256
+    observation_width: 256
+    video_dir: ./results/benchmark/robocasa_kitchen/videos
+    record_mode: failures
+
+output_dir: ./results/benchmark/robocasa_kitchen

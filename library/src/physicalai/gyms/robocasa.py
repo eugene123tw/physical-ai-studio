@@ -43,6 +43,7 @@ Note:
 from __future__ import annotations
 
 import logging
+import random
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any, ClassVar
 
@@ -59,8 +60,10 @@ __all__ = [
     "DEFAULT_CAMERAS",
     "DEFAULT_OBJ_REGISTRIES",
     "DEFAULT_STATE_ORDER",
+    "KITCHEN_TASKS",
     "OBS_STATE_DIM",
     "FieldOrder",
+    "RoboCasaBackend",
     "RoboCasaGym",
     "RoboCasaSplit",
     "RoboCasaTaskGroup",
@@ -199,6 +202,63 @@ DEFAULT_CAMERAS: tuple[str, ...] = (
 DEFAULT_OBJ_REGISTRIES: tuple[str, ...] = ("objaverse", "lightwheel")
 
 
+class RoboCasaBackend(StrEnum):
+    """RoboCasa simulator release driven by ``RoboCasaGym``.
+
+    The two releases use different fixtures, layouts, styles and object
+    splits, so a checkpoint fine-tuned on one is out-of-distribution on the
+    other. They cannot share a venv (both install the ``robocasa`` package).
+    """
+
+    # Upstream robocasa v1.0 (RoboCasa365), ``install_robocasa.sh``.
+    V1 = "v1"
+    # GR00T RoboCasa Kitchen fork (squarefk/robocasa 0.2.0), ``install_robocasa_kitchen.sh``.
+    # Used for the GR00T / RLDX-1 ``FT-ROBOCASA`` 24-task numbers.
+    KITCHEN = "kitchen"
+
+
+# The 24 RoboCasa Kitchen tasks evaluated by GR00T / RLDX-1.
+KITCHEN_TASKS: tuple[str, ...] = (
+    "TurnSinkSpout",
+    "TurnOnStove",
+    "TurnOnSinkFaucet",
+    "TurnOnMicrowave",
+    "TurnOffStove",
+    "TurnOffSinkFaucet",
+    "TurnOffMicrowave",
+    "PnPStoveToCounter",
+    "PnPSinkToCounter",
+    "PnPMicrowaveToCounter",
+    "PnPCounterToStove",
+    "PnPCounterToSink",
+    "PnPCounterToMicrowave",
+    "PnPCounterToCab",
+    "PnPCabToCounter",
+    "OpenSingleDoor",
+    "OpenDrawer",
+    "OpenDoubleDoor",
+    "CoffeeSetupMug",
+    "CoffeeServeMug",
+    "CoffeePressButton",
+    "CloseSingleDoor",
+    "CloseDrawer",
+    "CloseDoubleDoor",
+)
+
+# The Kitchen fork renders at 512x512 and always pads/resizes to 256x256.
+_KITCHEN_IMAGE_SIZE = 256
+_KITCHEN_IMAGE_KEYS: dict[str, str] = {
+    "robot0_agentview_left": "video.res256_image_side_0",
+    "robot0_agentview_right": "video.res256_image_side_1",
+    "robot0_eye_in_hand": "video.res256_image_wrist_0",
+}
+_KITCHEN_EPISODE_LENGTH = 720
+_KITCHEN_EPISODE_LENGTH_OVERRIDES: dict[str, int] = {"OpenDoubleDoor": 1000}
+# Upstream episode seed is (seed + lane) * stride + lane_episode - 1 over `lanes` parallel envs.
+_KITCHEN_SEED_STRIDE = 100_000
+_KITCHEN_LANES = 5
+
+
 class RoboCasaTaskGroup(StrEnum):
     """RoboCasa task-group keywords, expanded via robocasa's own dataset_registry.
 
@@ -245,25 +305,43 @@ _TASK_GROUP_SPLITS: dict[RoboCasaTaskGroup, RoboCasaSplit] = {
 _FALLBACK_EPISODE_LENGTH = 1000
 
 
-def _resolve_episode_length(task: str, episode_length: int | None) -> int:
+def _resolve_episode_length(
+    task: str,
+    episode_length: int | None,
+    backend: RoboCasaBackend = RoboCasaBackend.V1,
+) -> int:
     """Resolve the per-episode step limit for ``task``.
 
-    An explicit ``episode_length`` always wins. Otherwise, look up the
-    official per-task horizon from robocasa's own dataset_registry (task
-    horizons vary widely -- roughly 200-700 for atomic tasks, up to ~4800
-    for some composite/pretrain tasks) via robocasa's own
-    ``get_task_horizon``, which robocasa exposes for exactly this purpose.
+    An explicit ``episode_length`` always wins. Otherwise, for the v1.0
+    backend, look up the official per-task horizon from robocasa's own
+    dataset_registry (task horizons vary widely -- roughly 200-700 for
+    atomic tasks, up to ~4800 for some composite/pretrain tasks) via
+    robocasa's own ``get_task_horizon``. The Kitchen backend uses the
+    GR00T / RLDX-1 eval horizon (720, 1000 for ``OpenDoubleDoor``).
 
     Args:
         task: RoboCasa task name.
         episode_length: Explicit override, if any.
+        backend: Simulator release the task runs on.
 
     Returns:
         Resolved max steps for this task.
+
+    Raises:
+        ImportError: If the v1.0 backend is used without robocasa v1.0 installed.
     """
     if episode_length is not None:
         return episode_length
-    from robocasa.utils.dataset_registry_utils import get_task_horizon  # noqa: PLC0415
+    if backend == RoboCasaBackend.KITCHEN:
+        return _KITCHEN_EPISODE_LENGTH_OVERRIDES.get(task, _KITCHEN_EPISODE_LENGTH)
+    try:
+        from robocasa.utils.dataset_registry_utils import get_task_horizon  # noqa: PLC0415
+    except ModuleNotFoundError as e:
+        msg = (
+            "The installed robocasa has no v1.0 dataset registry (is it the GR00T Kitchen fork?). "
+            "Use backend='kitchen', or install robocasa v1.0 with install_robocasa.sh."
+        )
+        raise ImportError(msg) from e
 
     try:
         return int(get_task_horizon(task))
@@ -340,6 +418,7 @@ class RoboCasaGym(Gym):
         obj_registries: Sequence[str] | None = None,
         state_order: FieldOrder | None = None,
         action_order: FieldOrder | None = None,
+        backend: RoboCasaBackend = RoboCasaBackend.V1,
     ) -> None:
         """Initialize a RoboCasa gym for one task.
 
@@ -374,8 +453,29 @@ class RoboCasaGym(Gym):
             action_order: Ordered field schema for the flat action vector,
                 analogous to `state_order`. Defaults to
                 ``DEFAULT_ACTION_ORDER``.
+            backend: Simulator release to drive. ``RoboCasaBackend.KITCHEN``
+                needs the GR00T Kitchen fork installed
+                (``install_robocasa_kitchen.sh``); it uses the fork's fixed
+                layout/style pairs and object split, renders 256x256 images
+                only, and ignores ``split`` and ``obj_registries``. Its
+                ``reset(seed, episode_index)`` reproduces the upstream
+                GR00T / RLDX-1 per-episode scene seeds.
+
+        Raises:
+            ValueError: If the Kitchen backend is given an unsupported
+                camera or image size.
         """
         _check_robocasa_available()
+
+        self.backend = RoboCasaBackend(backend)
+        if self.backend == RoboCasaBackend.KITCHEN:
+            if (observation_height, observation_width) != (_KITCHEN_IMAGE_SIZE, _KITCHEN_IMAGE_SIZE):
+                msg = f"The Kitchen backend only renders {_KITCHEN_IMAGE_SIZE}x{_KITCHEN_IMAGE_SIZE} images."
+                raise ValueError(msg)
+            unknown = set(camera_names or ()) - set(_KITCHEN_IMAGE_KEYS)
+            if unknown:
+                msg = f"The Kitchen backend has no camera(s) {sorted(unknown)}; use {sorted(_KITCHEN_IMAGE_KEYS)}."
+                raise ValueError(msg)
 
         self.task = task
         self.obs_type = obs_type
@@ -388,7 +488,7 @@ class RoboCasaGym(Gym):
         self.state_order = state_order if state_order is not None else DEFAULT_STATE_ORDER
         self.action_order = action_order if action_order is not None else DEFAULT_ACTION_ORDER
 
-        self._max_episode_steps = _resolve_episode_length(task, episode_length)
+        self._max_episode_steps = _resolve_episode_length(task, episode_length, self.backend)
 
         # Deferred — the underlying MuJoCo env is created lazily on first
         # reset() so that constructing many RoboCasaGym instances stays
@@ -439,9 +539,32 @@ class RoboCasaGym(Gym):
             dtype=np.float32,
         )
 
-    def _ensure_env(self) -> None:
-        """Create the underlying ``RoboCasaGymEnv`` on first use."""
+    def _ensure_env(self, seed: int | None = None) -> None:
+        """Create the underlying RoboCasa env on first use.
+
+        Args:
+            seed: Construction seed for the Kitchen backend's robosuite env.
+
+        Raises:
+            ImportError: If the Kitchen backend is requested but the GR00T
+                Kitchen fork is not installed.
+        """
         if self._env is not None:
+            return
+
+        if self.backend == RoboCasaBackend.KITCHEN:
+            try:
+                from robocasa.utils.gym_utils.gymnasium_groot import GrootRoboCasaEnv  # noqa: PLC0415
+            except ImportError as e:
+                msg = (
+                    "backend='kitchen' needs the GR00T RoboCasa Kitchen fork; install it into a "
+                    "dedicated venv with library/scripts/benchmark/install_robocasa_kitchen.sh."
+                )
+                raise ImportError(msg) from e
+
+            # Same env as gym.make("robocasa_panda_omron/<task>_PandaOmron_Env", enable_render=True).
+            self._env = GrootRoboCasaEnv(env_name=self.task, robots_name="PandaOmron", enable_render=True, seed=seed)
+            self.task_description = self._env.env.get_ep_meta().get("lang", self.task)
             return
 
         from robocasa.wrappers.gym_wrapper import RoboCasaGymEnv  # noqa: PLC0415
@@ -473,7 +596,7 @@ class RoboCasaGym(Gym):
             Dict with ``pixels: {cam: HWC uint8}`` and, when
             ``obs_type="pixels_agent_pos"``, ``agent_pos: (16,) float32``.
         """
-        images = {cam: raw_obs[f"video.{cam}"] for cam in self.camera_names if f"video.{cam}" in raw_obs}
+        images = {cam: raw_obs[key] for cam in self.camera_names if (key := self._image_key(cam)) in raw_obs}
 
         if self.obs_type == "pixels":
             return {"pixels": images}
@@ -483,6 +606,34 @@ class RoboCasaGym(Gym):
         agent_pos = _concat_fields(self.state_order, named_state)
 
         return {"pixels": images, "agent_pos": agent_pos}
+
+    def _image_key(self, camera: str) -> str:
+        """Return the raw observation key holding ``camera``'s image for this backend.
+
+        Returns:
+            Key into the raw env observation dict.
+        """
+        if self.backend == RoboCasaBackend.KITCHEN:
+            return _KITCHEN_IMAGE_KEYS[camera]
+        return f"video.{camera}"
+
+    @staticmethod
+    def _kitchen_episode_seed(seed: int, episode_index: int) -> int:
+        """Map a Studio episode to the upstream GR00T / RLDX-1 Kitchen scene seed.
+
+        The Studio benchmark resets episode ``i`` with ``seed = base + i``.
+        Upstream runs ``_KITCHEN_LANES`` envs; env ``lane`` seeds the scene
+        it saves as ``episode_k`` with ``(base + lane) * stride + k - 1``
+        (its VideoRecordingWrapper seeds before incrementing the id).
+        Episode ``i`` maps to ``lane = i % lanes``, ``k = i // lanes``, so
+        ``N`` Studio episodes cover the same scenes as ``N`` upstream episodes.
+
+        Returns:
+            Episode seed for numpy and the robosuite env RNG.
+        """
+        base = seed - episode_index
+        lane_episode, lane = divmod(episode_index, _KITCHEN_LANES)
+        return (base + lane) * _KITCHEN_SEED_STRIDE + lane_episode - 1
 
     def to_observation(
         self,
@@ -539,20 +690,30 @@ class RoboCasaGym(Gym):
         self,
         *,
         seed: int | None = None,
-        episode_index: int = 0,  # noqa: ARG002
+        episode_index: int = 0,
         **reset_kwargs: Any,  # noqa: ANN401, ARG002
     ) -> tuple[Observation, dict[str, Any]]:
         """Reset the environment and return ``(Observation, info)``.
 
         Args:
             seed: Optional random seed forwarded to the MuJoCo env.
-            episode_index: Index of the episode being reset (unused). Defaults to 0.
+            episode_index: Index of the episode being reset. Only used by
+                the Kitchen backend to derive the upstream scene seed.
             **reset_kwargs: Ignored, present for ``Gym`` ABC compatibility.
 
         Returns:
             Tuple of ``(Observation, info_dict)``.
         """
-        self._ensure_env()
+        if self.backend == RoboCasaBackend.KITCHEN and seed is not None:
+            seed = self._kitchen_episode_seed(seed, episode_index)
+            self._ensure_env(seed=seed)
+            # Mirrors RLDX-1's VideoRecordingWrapper: robosuite samples the scene from env.rng, not reset()'s seed.
+            random.seed(seed)
+            np.random.seed(seed)  # noqa: NPY002
+            self._env.env.seed = seed
+            self._env.env.rng = np.random.default_rng(seed)
+        else:
+            self._ensure_env()
         raw_obs, _ = self._env.reset(seed=seed)
 
         ep_meta = self._env.env.get_ep_meta()
@@ -642,6 +803,7 @@ def create_robocasa_gyms(
     obj_registries: Sequence[str] | None = None,
     state_order: FieldOrder | None = None,
     action_order: FieldOrder | None = None,
+    backend: RoboCasaBackend = RoboCasaBackend.V1,
 ) -> list[RoboCasaGym]:
     """Create one ``RoboCasaGym`` per resolved task name.
 
@@ -669,13 +831,17 @@ def create_robocasa_gyms(
             ``RoboCasaGym``'s ``state_order`` docs.
         action_order: Forwarded to each ``RoboCasaGym``. See
             ``RoboCasaGym``'s ``action_order`` docs.
+        backend: Forwarded to each ``RoboCasaGym``. Task groups are
+            v1.0-only; pass explicit names (e.g. ``KITCHEN_TASKS``) for
+            ``RoboCasaBackend.KITCHEN``.
 
     Returns:
         ``list[RoboCasaGym]``, one per resolved task name.
 
     Raises:
         TypeError: If ``tasks`` is a bare string.
-        ValueError: If ``tasks`` is empty or names an unknown task group.
+        ValueError: If ``tasks`` is empty, names an unknown task group, or
+            is a task group with the Kitchen backend.
 
     Examples:
         All v1.0 atomic tasks::
@@ -690,6 +856,9 @@ def create_robocasa_gyms(
     """
     _check_robocasa_available()
 
+    if isinstance(tasks, RoboCasaTaskGroup) and backend == RoboCasaBackend.KITCHEN:
+        msg = f"Task group {tasks.value!r} is v1.0-only; pass explicit task names for backend='kitchen'."
+        raise ValueError(msg)
     if isinstance(tasks, RoboCasaTaskGroup):
         task_names, resolved_split = _resolve_task_group(tasks)
     elif isinstance(tasks, str):
@@ -720,6 +889,7 @@ def create_robocasa_gyms(
             obj_registries=obj_registries,
             state_order=state_order,
             action_order=action_order,
+            backend=backend,
         )
         for name in task_names
     ]

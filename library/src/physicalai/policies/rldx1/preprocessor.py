@@ -53,7 +53,7 @@ from physicalai.policies.utils import in_episode_bound
 from physicalai.policies.utils.normalization import FeatureNormalizeTransform
 
 from .augmentations import AspectAreaResizeAndCrop
-from .constants import ATTENTION_MASK, EMBODIMENT_ID, IMAGE_GRID_THW, INPUT_IDS, PIXEL_VALUES
+from .constants import ACTION_DIM_MASK, ATTENTION_MASK, EMBODIMENT_ID, IMAGE_GRID_THW, INPUT_IDS, PIXEL_VALUES
 from .preprocessing import (
     build_qwen_conversation,
     build_state_action_degenerate_masks,
@@ -104,6 +104,7 @@ OBSERVATION_IMAGE = "observation.image"
 
 # Transform output keys (RLDX inputs dict).
 NUM_VIEWS = "num_views"
+NUM_FRAMES = "num_frames"
 ACTION_MASK = "action_mask"
 
 # Default padded dimensions (match RLDX PT config.json).
@@ -238,6 +239,8 @@ class Rldx1Preprocessor(nn.Module):
         # its min/max/q01/q99 buffers move with `.to(device)` and export cleanly.
         sa_features = build_state_action_features(stats)
         self._has_sa_features = bool(sa_features)
+        action_feature = sa_features.get(ACTION)
+        self._env_action_dim = int(action_feature.shape[-1]) if action_feature and action_feature.shape else None
         if sa_features:
             norm_map = build_state_action_norm_map(use_percentiles=use_percentiles)
             self._state_action_normalizer: nn.Module = FeatureNormalizeTransform(sa_features, norm_map)
@@ -461,7 +464,7 @@ class Rldx1Preprocessor(nn.Module):
         has_action = batch_dict.get(ACTION) is not None
 
         sa_inputs = self._normalize_pad_state_action(batch_dict, has_action=has_action)
-        conversations, _ = self._build_conversations(batch_dict, view_keys, tasks, batch_size)
+        conversations, num_frames = self._build_conversations(batch_dict, view_keys, tasks, batch_size)
         vlm = tokenize_vlm_batch(self._vlm_processor, conversations)
 
         inputs: dict[str, torch.Tensor] = {
@@ -470,12 +473,20 @@ class Rldx1Preprocessor(nn.Module):
             PIXEL_VALUES: vlm[PIXEL_VALUES],
             IMAGE_GRID_THW: vlm[IMAGE_GRID_THW],
             NUM_VIEWS: torch.tensor(len(view_keys)),
+            NUM_FRAMES: torch.tensor(num_frames),
             STATE: sa_inputs[STATE],
             EMBODIMENT_ID: torch.tensor([self.embodiment_id] * batch_size),
         }
         if has_action:
             inputs[ACTION] = sa_inputs[ACTION]
             inputs[ACTION_MASK] = sa_inputs[ACTION_MASK]
+
+        env_action_dim = self._env_action_dim
+        if env_action_dim is None:
+            env_action_dim = int(batch_dict[ACTION].shape[-1]) if has_action else self.max_action_dim
+        action_dim_mask = torch.zeros(batch_size, self.action_horizon, self.max_action_dim)
+        action_dim_mask[..., :env_action_dim] = 1
+        inputs[ACTION_DIM_MASK] = action_dim_mask
 
         return {key: (value.to(device) if isinstance(value, torch.Tensor) else value) for key, value in inputs.items()}
 

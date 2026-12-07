@@ -173,6 +173,7 @@ class SingleStreamBlock(nn.Module):
         time_token: torch.Tensor | None = None,
         block_idx: int = 0,  # noqa: ARG002
         attn_mask: torch.Tensor | None = None,
+        row_scale: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Forward pass following Flux SingleStreamBlock pattern.
 
@@ -188,6 +189,8 @@ class SingleStreamBlock(nn.Module):
             block_idx: Block index (reserved for future use). Default ``0``.
             attn_mask: Optional attention mask passed to
                 ``F.scaled_dot_product_attention``.
+            row_scale: Optional ``(N, 1)`` per-row factor on the residual update
+                (see ``MSAT.vl_row_scale``).
 
         Returns:
             Updated ``x`` of shape ``(B, N, hidden_size)``.
@@ -258,7 +261,8 @@ class SingleStreamBlock(nn.Module):
         output = self.linear2(torch.cat([attn, mlp_out], dim=-1))  # (B, N, inner_dim)
         # Apply post-norm to the final output (Z-Image style: norm after combining branches)
         output = self.post_norm(output)
-        return x + mod.gate * self.dropout(output)
+        gate = mod.gate if row_scale is None else mod.gate * row_scale
+        return x + gate * self.dropout(output)
 
 
 class DoubleStreamBlock(nn.Module):

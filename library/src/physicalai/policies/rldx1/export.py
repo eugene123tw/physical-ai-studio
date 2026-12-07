@@ -28,6 +28,7 @@ from physicalai.export.backends import (
 )
 from physicalai.policies.rldx1.components.backbone.graph_safe_rldx1 import GraphSafeRldx1Model
 from physicalai.policies.rldx1.utils.export import (
+    aligned_hidden_widths,
     build_compress_reference_ids,
     build_padded_sample,
     build_rldx1_token_composer_params,
@@ -39,7 +40,7 @@ from physicalai.policies.rldx1.utils.export import (
 )
 from physicalai.policies.rldx1.utils.stats import get_dataset_stats_entry, resolve_feature_shape
 
-from .constants import ATTENTION_MASK, INPUT_IDS, PIXEL_VALUES, POSITION_IDS
+from .constants import ATTENTION_MASK, INPUT_IDS, NOISE, PIXEL_VALUES, POSITION_IDS
 from .vtc_buffer import VtcWindowBuffer
 
 if TYPE_CHECKING:
@@ -194,12 +195,16 @@ class Rldx1ExportMixin(ExportablePolicyMixin):
             type="normalize",
             stats={STATE: get_dataset_stats_entry(self._dataset_stats, f"observation.{STATE}", STATE)},
             mode="quantiles",
+            # Match Rldx1Preprocessor: constant (q99 == q01) channels normalize to 0, not -1.
+            degenerate="zero",
+            clip=bool(self.config.clip_outliers),
         )
         postproc_specs = [
             ComponentSpec(
                 type="denormalize",
                 stats={ACTION: self._dataset_stats[ACTION]},
                 mode="quantiles",
+                clip=bool(self.config.clip_outliers),
             ),
         ]
         callback_specs = [
@@ -240,6 +245,7 @@ class Rldx1ExportMixin(ExportablePolicyMixin):
         extra_args: dict[str, ExportParameters] = {}
         num_views = int(self.config.num_views or 1)
         num_frames = int(self.config.video_length)
+        noise_shape = [int(self.config.action_horizon), int(self.config.max_action_dim)]
         output_names = [feature.name for feature in (self.outputs_schema or [])]
         extra_args["onnx"] = ONNXExportParameters(
             exporter_kwargs={
@@ -254,6 +260,7 @@ class Rldx1ExportMixin(ExportablePolicyMixin):
                     num_views=num_views,
                     num_frames=num_frames,
                     max_state_dim=self.config.max_state_dim,
+                    noise_shape=noise_shape,
                 ),
                 ComponentSpec(
                     type="hf_tokenizer",
@@ -270,7 +277,7 @@ class Rldx1ExportMixin(ExportablePolicyMixin):
             callbacks_specs=callback_specs,
         )
         extra_args["openvino"] = OpenVINOExportParameters(
-            inputs=[PIXEL_VALUES, INPUT_IDS, POSITION_IDS, ATTENTION_MASK, STATE],
+            inputs=[PIXEL_VALUES, INPUT_IDS, POSITION_IDS, ATTENTION_MASK, STATE, NOISE],
             outputs=output_names,
             compress_to_fp16=self.config.compress_to_fp16,
             via_onnx=False,
@@ -284,6 +291,7 @@ class Rldx1ExportMixin(ExportablePolicyMixin):
                     num_views=num_views,
                     num_frames=num_frames,
                     max_state_dim=self.config.max_state_dim,
+                    noise_shape=noise_shape,
                 ),
                 ComponentSpec(
                     type="ov_tokenizer",
@@ -369,8 +377,9 @@ class Rldx1ExportMixin(ExportablePolicyMixin):
     ) -> Generator[None, None, None]:
         """Temporarily swap self.model for its graph-safe export view.
 
-        The action head's residual stream is rescaled to fit f16 (see
-        ``f16_safe_residual_stream``) while the view is active.
+        The action head is made f16-safe (see ``f16_safe_action_head``) and MLP
+        hidden widths are zero-padded (see ``aligned_hidden_widths``) while the
+        view is active.
 
         Args:
             input_ids: Export sample token ids.
@@ -402,7 +411,11 @@ class Rldx1ExportMixin(ExportablePolicyMixin):
         )
         msat = original.action_model.model
         try:
-            with f16_safe_action_head(graph_safe, msat, untie_first_step=untie_first_step):
+            # Pad before the untie, which clones the padded vl_mlp.w3 weights.
+            with (
+                aligned_hidden_widths(graph_safe),
+                f16_safe_action_head(graph_safe, msat, untie_first_step=untie_first_step),
+            ):
                 self.model = graph_safe  # type: ignore[assignment]
                 yield
         finally:
@@ -501,4 +514,11 @@ class Rldx1ExportMixin(ExportablePolicyMixin):
             config=self.config,
         )
         tensor_sample.update(padded_sample)
+        batch_size = int(tensor_sample[INPUT_IDS].shape[0])
+        tensor_sample[NOISE] = torch.randn(
+            batch_size,
+            int(self.config.action_horizon),
+            int(self.config.max_action_dim),
+            device=tensor_sample[INPUT_IDS].device,
+        )
         return tensor_sample

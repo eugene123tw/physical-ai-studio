@@ -95,12 +95,13 @@ class TestSmolVLAPolicy:
 
     def test_lazy_initialization(self) -> None:
         """Test lazy initialization doesn't create model."""
-        policy = SmolVLA()
+        policy = SmolVLA(pretrained_name_or_path=None)
         assert policy.model is None
 
     def test_hyperparameters_saved(self) -> None:
         """Test hyperparameters are saved for checkpoint."""
         policy = SmolVLA(
+            pretrained_name_or_path=None,
             chunk_size=100,
             optimizer_lr=2e-4,
             freeze_vision_encoder=False,
@@ -114,12 +115,12 @@ class TestSmolVLAPolicy:
 
     def test_save_hyperparameters_ignores_compile_model(self) -> None:
         """Test compile_model is excluded from saved hyperparameters."""
-        policy = SmolVLA(compile_model=True)
+        policy = SmolVLA(pretrained_name_or_path=None, compile_model=True)
         assert "compile_model" not in policy.hparams
 
     def test_config_attribute(self) -> None:
         """Test SmolVLA policy has config attribute."""
-        policy = SmolVLA(chunk_size=100, optimizer_lr=2e-4)
+        policy = SmolVLA(pretrained_name_or_path=None, chunk_size=100, optimizer_lr=2e-4)
 
         assert policy.config is not None
         assert policy.config.chunk_size == 100
@@ -127,7 +128,7 @@ class TestSmolVLAPolicy:
 
     def test_n_action_steps(self) -> None:
         """Test n_action_steps is correctly set."""
-        policy = SmolVLA(n_action_steps=25, chunk_size=50)
+        policy = SmolVLA(pretrained_name_or_path=None, n_action_steps=25, chunk_size=50)
         assert policy._n_action_steps == 25
         assert policy.config.n_action_steps == 25
 
@@ -136,14 +137,14 @@ class TestSmolVLAPolicy:
         """Test methods raise ValueError if model not initialized."""
         from physicalai.data import Observation
 
-        policy = SmolVLA()
+        policy = SmolVLA(pretrained_name_or_path=None)
         dummy_obs = Observation(state=torch.randn(1, 10))
         with pytest.raises(ValueError, match="not initialized"):
             getattr(policy, method)(dummy_obs)
 
     def test_on_load_checkpoint_inserts_missing_target_time_params(self) -> None:
         """Legacy checkpoints missing target-time MLP params are migrated."""
-        policy = SmolVLA()
+        policy = SmolVLA(pretrained_name_or_path=None)
         policy.model = SimpleNamespace(
             _model=SimpleNamespace(
                 target_time_mlp_in=SimpleNamespace(
@@ -301,6 +302,48 @@ class TestSmolVLAPreprocessor:
 
         batch = {
             f"{IMAGES}.overview": torch.full((1, 3, 2, 2), 1.0),
+            STATE: torch.randn(1, 4),
+        }
+
+        with pytest.raises(ValueError, match="must match the batch image keys exactly"):
+            preprocessor._preprocess_images(batch)
+
+    def test_image_key_reorder_map_applies_to_single_unnamed_image(self) -> None:
+        """Test a single-entry reorder map applies to the lone ``images`` key used by export (#1384)."""
+        from physicalai.data.constants import IMAGE_MASKS
+        from physicalai.data.observation import IMAGES, STATE
+        from physicalai.policies.smolvla.preprocessor import SmolVLAPreprocessor
+
+        preprocessor = SmolVLAPreprocessor(
+            image_resolution=(2, 2),
+            image_key_reorder_map={"overview": 1},
+            num_cameras=2,
+        )
+
+        batch = {
+            IMAGES: torch.full((1, 3, 2, 2), 1.0),
+            STATE: torch.randn(1, 4),
+        }
+
+        result = preprocessor._preprocess_images(batch)
+
+        assert result[IMAGES].shape[0] == 2
+        torch.testing.assert_close(result[IMAGES][0], torch.full((1, 3, 2, 2), -1.0))
+        torch.testing.assert_close(result[IMAGES][1], torch.full((1, 3, 2, 2), 1.0))
+        torch.testing.assert_close(result[IMAGE_MASKS], torch.tensor([[False], [True]]))
+
+    def test_image_key_reorder_map_rejects_single_unnamed_image_with_multi_entry_map(self) -> None:
+        """Test a lone ``images`` key is still rejected when the map names several cameras."""
+        from physicalai.data.observation import IMAGES, STATE
+        from physicalai.policies.smolvla.preprocessor import SmolVLAPreprocessor
+
+        preprocessor = SmolVLAPreprocessor(
+            image_resolution=(2, 2),
+            image_key_reorder_map={"overview": 0, "gripper": 1},
+        )
+
+        batch = {
+            IMAGES: torch.full((1, 3, 2, 2), 1.0),
             STATE: torch.randn(1, 4),
         }
 
@@ -558,6 +601,27 @@ class TestAttentionModes:
         """Test prefix length default value."""
         config = SmolVLAConfig()
         assert config.prefix_length == -1
+
+    def test_eager_attention_fully_masked_rows_stay_finite(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Padding rows have no visible keys; bf16/f16 backends turn the float32-min fill into -inf (NaN softmax)."""
+        from physicalai.policies.smolvla.model import _SmolVLMWithExpertModel
+
+        torch.manual_seed(0)
+        batch, seq, heads, head_dim = 1, 4, 2, 8
+        q, k, v = (torch.randn(batch, seq, heads, head_dim) for _ in range(3))
+        valid = torch.tensor([[True, True, True, False]])
+        mask = valid[:, None, :] & valid[:, :, None]  # last row fully masked
+        expected = torch.nn.functional.scaled_dot_product_attention(
+            q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2), attn_mask=valid[:, None, None, :]
+        ).transpose(1, 2).reshape(batch, seq, heads * head_dim)
+
+        # Emulate the low-precision overflow of the masking constant.
+        monkeypatch.setattr(torch, "finfo", lambda _dtype: SimpleNamespace(min=float("-inf")))
+        stub = SimpleNamespace(num_attention_heads=heads, num_key_value_heads=heads)
+        out = _SmolVLMWithExpertModel.eager_attention_forward(stub, mask, batch, head_dim, q, k, v)
+
+        assert torch.isfinite(out).all()
+        torch.testing.assert_close(out[:, :3], expected[:, :3])
 
 
 class TestMixedPrecisionDtypeCasting:
@@ -1085,7 +1149,7 @@ class TestNoiseDefault:
     def test_random_noise_is_on_by_default(self) -> None:
         """The model uses this flag for the training noise too; zero training noise lets the
         flow-matching target be read off ``x_t``, so the loss collapses and the policy learns nothing."""
-        assert SmolVLA().config.use_random_input_noise is True
+        assert SmolVLA(pretrained_name_or_path=None).config.use_random_input_noise is True
 
 
 class TestNoiseInput:
@@ -1128,7 +1192,10 @@ class TestNoiseInput:
         assert sample[NOISE].shape == (1, 20, 32)
         assert sample[NOISE].dtype == torch.float32
 
-    @pytest.mark.parametrize(("backend", "expected"), [("onnx", [[20, 32]]), ("openvino", [[20, 32]]), ("torch", [])])
+    @pytest.mark.parametrize(
+        ("backend", "expected"),
+        [("onnx", [[20, 32]]), ("openvino", [[20, 32]]), ("executorch", [[20, 32]]), ("torch", [])],
+    )
     def test_manifest_draws_the_noise_for_graph_exports(self, backend: str, expected: list) -> None:
         """Graph exports get the noise from the runtime; eager torch samples it itself."""
         from physicalai.policies.smolvla import SmolVLA
@@ -1137,6 +1204,19 @@ class TestNoiseInput:
         noise = [spec.model_dump() for spec in args[backend].preprocessors_specs if spec.type == "noise"]
 
         assert [spec["shape"] for spec in noise] == expected
+
+    def test_executorch_export_is_supported_with_portable_delegate(self) -> None:
+        from physicalai.export import ExportBackend
+        from physicalai.policies.smolvla import SmolVLA
+
+        assert ExportBackend.EXECUTORCH in SmolVLA.get_supported_export_backends()
+
+        args = SmolVLA.extra_export_args.fget(self._stub(rtc=False))  # type: ignore[attr-defined]
+        export_args = args["executorch"]
+
+        assert export_args.delegate == "portable"
+        assert export_args.preprocessors_specs[-1].type == "hf_tokenizer"
+        assert export_args.preprocessors_specs[-1].revision == "7b375e1b73b11138ff12fe22c8f2822d8fe03467"
 
     def test_zero_start_noise_stays_in_the_graph(self) -> None:
         """With ``use_random_input_noise=False`` eager inference starts from zeros; exports must too."""

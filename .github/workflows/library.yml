@@ -29,7 +29,7 @@ jobs:
     steps:
       - &harden-runner
         name: Harden the runner
-        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
+        uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
         with:
           disable-sudo: false
           disable-telemetry: true
@@ -75,6 +75,7 @@ jobs:
           files_yaml: |
             test:
               - library/**
+              - plugins/**
               - .github/workflows/library.yml
               - '!**/*.md'
               - '!**/docs/**'
@@ -98,7 +99,7 @@ jobs:
 
       - &set-up-uv
         name: Install uv
-        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           version: "0.12.17"
 
@@ -108,7 +109,7 @@ jobs:
         run: uv sync --group dev
 
       - name: Run prek
-        uses: j178/prek-action@44924fe9ef4a6f88253c4b6b1bf11c689d3ce53d # v3.1.0
+        uses: j178/prek-action@7b101f8338a08d2bd6fdb3625e4e7692428763a3 # v3.1.1
         with:
           extra-args: --all-files
           working-directory: library
@@ -140,7 +141,7 @@ jobs:
       - name: Install dependencies
         working-directory: library
         run: |
-          uv sync --frozen --extra tests --extra libero --extra policies --extra cpu --extra loggers
+          uv sync --frozen --extra tests --extra libero --extra policies --extra cpu --extra loggers --extra lerobot
 
       - name: Run python unit tests
         working-directory: library
@@ -149,7 +150,13 @@ jobs:
           MUJOCO_GL: egl
           PYOPENGL_PLATFORM: egl
         run: |
-          uv run --no-sync pytest tests/unit
+          uv run --no-sync pytest -c pyproject.toml tests/unit ../plugins/policies/lerobot/tests
+
+      - name: Run python regression tests
+        working-directory: library
+        # First-party policies on the fixed dataset and the stand-in framework; CPU, offline, seeded.
+        run: |
+          uv run --no-sync pytest tests/regression -m "regression and not integration"
 
   integration-tests:
     runs-on: [self-hosted, Linux, X64, gpu]
@@ -178,7 +185,7 @@ jobs:
       - name: Install dependencies
         working-directory: library
         run: |
-          uv sync --frozen --extra tests --extra libero --extra policies --extra cu132
+          uv sync --frozen --extra tests --extra libero --extra policies --extra cu132 --extra lerobot
 
       - name: Run python integration tests
         working-directory: library
@@ -194,6 +201,28 @@ jobs:
           HF_LEROBOT_HOME: ${{ runner.temp }}/lerobot_test
         run: |
           uv run --no-sync pytest tests/integration -m "not slow"
+
+      - name: Compute plugin worker environment key
+        id: worker-env
+        working-directory: library
+        run: |
+          key=$(uv run --no-sync python -c "from physicalai_lerobot_policy_plugin.engine import LeRobotEngine; print(LeRobotEngine.environment_for_policy('act').key('cpu'))")
+          echo "lerobot=${key}" >> "$GITHUB_OUTPUT"
+
+      - name: Restore plugin worker environments
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/isolate-cache
+          key: physicalai-isolate-${{ runner.os }}-lerobot-cpu-${{ steps.worker-env.outputs.lerobot }}
+
+      - name: Run plugin regression tests
+        working-directory: library
+        env:
+          PHYSICALAI_ISOLATE_CACHE: ${{ runner.temp }}/isolate-cache
+        # Worker locks are resolved without an exclude-newer cutoff; uv rejects them when one is set.
+        run: |
+          unset UV_EXCLUDE_NEWER
+          uv run --no-sync pytest tests/regression -m "regression and integration"
 
   integration-tests-robocasa:
     runs-on: [self-hosted, Linux, X64, gpu]

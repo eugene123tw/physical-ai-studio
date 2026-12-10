@@ -572,8 +572,9 @@ def f16_safe_action_head(root: nn.Module, msat: MSAT, *, untie_first_step: bool)
 
     Both workarounds patch base ``nn.Linear`` weights, so LoRA adapters are folded
     in beforehand; otherwise the adapter branch would skip the rescale and untie.
-    The VL-row rescale is used when the head allows it, otherwise the whole
-    state-action residual stream is rescaled.
+    The whole residual stream is rescaled, and the single-stream VL rows on top
+    when the head allows it: fine-tuned heads can carry massive activations in
+    either (e.g. RLDX-1.1 on reBot: ~4e5 in the SA stream from ``double_blocks.0``).
 
     Args:
         root: Module traced for export (see ``untie_first_denoising_step``).
@@ -585,10 +586,9 @@ def f16_safe_action_head(root: nn.Module, msat: MSAT, *, untie_first_step: bool)
     """
     with ExitStack() as stack:
         stack.enter_context(merged_lora_scope(msat))
+        stack.enter_context(f16_safe_residual_stream(msat))
         if _can_rescale_vl_rows(msat):
             stack.enter_context(f16_safe_vl_rows(msat))
-        else:
-            stack.enter_context(f16_safe_residual_stream(msat))
         if untie_first_step:
             stack.enter_context(untie_first_denoising_step(root, msat))
         yield

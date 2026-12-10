@@ -8,6 +8,16 @@ model:
   init_args:
     pretrained_name_or_path: RLWRLD/RLDX-1.1-PT
     revision: e254e4547cb9b8b7dc580f436b42176dc882a418
+    # Upstream `video` fine-tune variant: 4 frames + motion module (fresh block, PT has none).
+    use_motion: true
+    learning_rate: 3.0e-5          # sweep 1e-5 / 3e-5; upstream 1e-4 is for batch 1024
+    scheduler_decay_lr: 3.0e-6
+    weight_decay: 1.0e-5           # upstream
+    tune_visual: false             # upstream
+    tune_top_llm_layers: 4         # upstream
+    # fp32 master weights for the trainable backbone, like upstream's DeepSpeed bf16 (~+2 bytes/param).
+    backbone_trainable_params_fp32: true
+    state_dropout_prob: 0.3        # 0.3-0.5 for ~150 demos (GR1 used 0.5)
 
 data:
   class_path: physicalai.data.lerobot.LeRobotDataModule
@@ -19,10 +29,12 @@ data:
     val_split: 0.1
 
 trainer:
-  max_epochs: 30
+  max_epochs: 20
   accelerator: gpu
   devices: 1
   precision: bf16-mixed
+  accumulate_grad_batches: 8       # effective batch 64
+  gradient_clip_val: 1.0           # upstream max_grad_norm
   log_every_n_steps: 20
   check_val_every_n_epoch: 1
   logger:

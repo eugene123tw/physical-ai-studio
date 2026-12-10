@@ -54,7 +54,7 @@ from transformers.optimization import Adafactor
 
 from physicalai.data import Dataset, Observation
 from physicalai.policies.base import Policy
-from physicalai.policies.rldx1.config import Rldx1Config, flatten_rldx_config
+from physicalai.policies.rldx1.config import Rldx1Config, flatten_rldx_config, motion_overrides
 from physicalai.policies.rldx1.constants import DEFAULT_REVISION_BY_MODEL_ID
 from physicalai.policies.rldx1.export import Rldx1ExportMixin
 from physicalai.policies.rldx1.model import Rldx1Model
@@ -162,9 +162,14 @@ class Rldx1(Rldx1ExportMixin, Policy):
             (default) keeps the checkpoint value, or 2 without a checkpoint.
             With ``video_length=4, video_stride=2`` the offsets are ``[-6,-4,-2,0]``
             (600 ms at 10 fps). Set ``video_stride=1`` for contiguous frames.
-        state_dropout_prob: Train-time state-feature dropout. Default 0.0, matching
-            upstream fine-tuning scripts; overrides the checkpoint value
-            (``RLDX-1.1-PT`` ships 0.3).
+        state_dropout_prob: Train-time state-feature dropout. Default 0.3, matching the
+            upstream fine-tuning CLI default and ``RLDX-1.1-PT``; overrides the checkpoint
+            value. Upstream benchmark recipes use 0.0 for large datasets (RoboCasa, LIBERO)
+            and 0.5 for GR-1 (1000 demos).
+        use_motion: Motion module in the vision encoder (upstream ``motion:on``). ``None``
+            (default) keeps the checkpoint's setting. ``True`` on a checkpoint without one
+            (e.g. ``RLWRLD/RLDX-1.1-PT``) adds a freshly initialized motion block, as
+            upstream's ``video`` fine-tune variant does. Needs ``video_length > 1``.
         clip_outliers: Clip normalized state/action to ``[-1, 1]`` at train and
             inference (upstream default ``True``). Set ``False`` (Pi05-style, no
             clip) for wide-range action spaces where ``QUANTILES`` bounds would
@@ -225,7 +230,8 @@ class Rldx1(Rldx1ExportMixin, Policy):
         # VTC video window
         video_length: int | None = None,
         video_stride: int | None = None,
-        state_dropout_prob: float = 0.0,
+        state_dropout_prob: float = 0.3,
+        use_motion: bool | None = None,
         # Image geometry
         image_min_area: int | None = None,
         # Normalization
@@ -238,7 +244,11 @@ class Rldx1(Rldx1ExportMixin, Policy):
         output_features: dict[str, Feature] | None = None,
         tokenizer_max_length: int = 1024,
     ) -> None:
-        """Initialize the RLDX-1 policy and save hyperparameters."""
+        """Initialize the RLDX-1 policy and save hyperparameters.
+
+        Raises:
+            ValueError: If ``use_motion`` is on with a single-frame ``video_length``.
+        """
         super().__init__(n_action_steps=n_action_steps)
         if compile_model:
             logger.warning("compile_model is not yet supported for Rldx1; ignoring request")
@@ -281,6 +291,7 @@ class Rldx1(Rldx1ExportMixin, Policy):
                 video_length=video_length,
                 video_stride=video_stride,
                 state_dropout_prob=state_dropout_prob,
+                use_motion=use_motion,
                 # Image geometry
                 image_min_area=image_min_area,
                 # Normalization
@@ -327,6 +338,7 @@ class Rldx1(Rldx1ExportMixin, Policy):
                 video_length=4 if video_length is None else video_length,
                 video_stride=2 if video_stride is None else video_stride,
                 state_dropout_prob=state_dropout_prob,
+                **motion_overrides(checkpoint_has_motion=False, use_motion=use_motion),
                 # Image geometry
                 image_min_area=image_min_area,
                 # Normalization
@@ -336,6 +348,10 @@ class Rldx1(Rldx1ExportMixin, Policy):
                 embodiment_tag=embodiment_tag,
                 tokenizer_max_length=tokenizer_max_length,
             )
+
+        if self.config.use_motion and self.config.video_length < 2:  # noqa: PLR2004
+            msg = f"use_motion needs video_length > 1, got {self.config.video_length}."
+            raise ValueError(msg)
 
         # Save `pretrained_name_or_path` so load_from_checkpoint() reconstructs
         # from the same base repo the checkpoint was actually fine-tuned from,
@@ -410,6 +426,7 @@ class Rldx1(Rldx1ExportMixin, Policy):
         video_length: int | None,
         video_stride: int | None,
         state_dropout_prob: float,
+        use_motion: bool | None,  # noqa: FBT001
         # Image geometry
         image_min_area: int | None,
         # Normalization
@@ -482,6 +499,12 @@ class Rldx1(Rldx1ExportMixin, Policy):
         if video_stride is not None:
             hf_config["video_stride"] = video_stride
         hf_config["state_dropout_prob"] = state_dropout_prob
+        hf_config.update(
+            motion_overrides(
+                checkpoint_has_motion=bool(hf_config.get("use_motion", False)),
+                use_motion=use_motion,
+            ),
+        )
         hf_config["clip_outliers"] = clip_outliers
         hf_config["compress_to_fp16"] = compress_to_fp16
         hf_config["image_min_area"] = image_min_area

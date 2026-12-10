@@ -25,7 +25,7 @@ from physicalai.policies.rldx1.components.backbone.modeling_qwen3_vl import (
     Qwen3VLVisionRotaryEmbedding,
 )
 from physicalai.policies.rldx1.components.backbone.motion import MotionModule, STSSTransformation
-from physicalai.policies.rldx1.config import Rldx1Config, flatten_rldx_config
+from physicalai.policies.rldx1.config import Rldx1Config, flatten_rldx_config, motion_overrides
 from physicalai.policies.rldx1.constants import ACTION_DIM_MASK, ACTION_PRED, BACKBONE_FEATURES
 from physicalai.policies.rldx1.model import RLDXActionModel
 from physicalai.policies.rldx1.utils.export import (
@@ -125,6 +125,34 @@ class TestFlattenConfig:
         """A nested block that is not an object is rejected."""
         with pytest.raises(TypeError, match="motion"):
             flatten_rldx_config(_v2_config(motion=[1, 2]))
+
+
+class TestMotionOverrides:
+    """``use_motion`` requests applied to a base checkpoint."""
+
+    @pytest.mark.parametrize("has_motion", [True, False])
+    def test_none_keeps_checkpoint(self, has_motion: bool) -> None:  # noqa: FBT001
+        """``None`` leaves the checkpoint's motion setting alone."""
+        assert motion_overrides(checkpoint_has_motion=has_motion, use_motion=None) == {}
+
+    def test_enable_on_pt(self) -> None:
+        """Turning motion on for a checkpoint without it uses upstream's v2 defaults."""
+        flat = flatten_rldx_config(_v2_config(motion=None))
+        flat.update(motion_overrides(checkpoint_has_motion=flat["use_motion"], use_motion=True))
+        config = Rldx1Config.from_dict(flat, strict=False)
+        assert config.use_motion is True
+        assert config.motion_use_layernorm is True
+        assert config.motion_insert_layer == 9
+        assert config.motion_injection_point == "vision_encoder"
+
+    def test_enable_on_motion_checkpoint_is_noop(self) -> None:
+        """A checkpoint that already has motion keeps its own block config."""
+        assert motion_overrides(checkpoint_has_motion=True, use_motion=True) == {}
+
+    def test_disable_on_motion_checkpoint_raises(self) -> None:
+        """Dropping a trained motion block is rejected."""
+        with pytest.raises(ValueError, match="use_motion=False"):
+            motion_overrides(checkpoint_has_motion=True, use_motion=False)
 
 
 class TestEmbodimentSlots:

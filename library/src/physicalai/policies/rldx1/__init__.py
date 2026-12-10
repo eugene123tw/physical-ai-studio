@@ -8,9 +8,9 @@ RLDX-1 (RLWRLD) is a flow-matching Vision-Language-Action model built on a
 Qwen3-VL-8B backbone and a Multi-Stream Action Transformer (MSAT) action head.
 
 v1 scope: pre-train (PT) -> fine-tune (FT) path only, starting from
-``RLWRLD/RLDX-1-PT``. The motion / memory / physics add-on streams and the
-RECAP RL trainer are deferred to phase 2. See
-``library/docs/rldx-1-integration.md``.
+``RLWRLD/RLDX-1-PT``. The motion module is supported (``use_motion``); the
+memory / physics add-on streams and the RECAP RL trainer are deferred to
+phase 2. See ``library/docs/rldx-1-integration.md``.
 
 .. note::
     Upstream weights ship under the non-commercial RLWRLD Model License v1.0.

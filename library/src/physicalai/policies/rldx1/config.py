@@ -45,6 +45,35 @@ _V2_FEATURES: dict[str, tuple[str, str, tuple[str, ...]]] = {
 }
 _V2_UNSUPPORTED_FEATURES = ("memory", "physics")
 _TUPLE_FIELDS = frozenset({"motion_window", "motion_ext_chnls", "motion_int_chnls"})
+# Upstream ``MotionConfig`` (v2) defaults that differ from the 1.0 flat defaults in Rldx1Config.
+_FRESH_MOTION_OVERRIDES: dict[str, Any] = {"use_motion": True, "motion_use_layernorm": True}
+
+
+def motion_overrides(*, checkpoint_has_motion: bool, use_motion: bool | None) -> dict[str, Any]:
+    """Return the flat config overrides that apply a ``use_motion`` request to a checkpoint.
+
+    Mirrors upstream ``motion:on``: a checkpoint without a motion block (e.g. ``RLDX-1.1-PT``)
+    gets a freshly initialized one with upstream's ``MotionConfig`` defaults.
+
+    Args:
+        checkpoint_has_motion: Whether the base checkpoint carries a motion module.
+        use_motion: ``None`` keeps the checkpoint, ``True`` enables, ``False`` disables.
+
+    Returns:
+        Flat ``Rldx1Config`` field overrides (empty when nothing changes).
+
+    Raises:
+        ValueError: If ``use_motion=False`` but the checkpoint was trained with a motion module.
+    """
+    if use_motion is None or use_motion == checkpoint_has_motion:
+        return {}
+    if not use_motion:
+        msg = (
+            "use_motion=False, but the checkpoint was trained with a motion module. "
+            "Leave use_motion unset, or start from an -IMG checkpoint for the single-frame variant."
+        )
+        raise ValueError(msg)
+    return dict(_FRESH_MOTION_OVERRIDES)
 
 
 def _optional_mapping(raw: Mapping[str, Any], key: str) -> Mapping[str, Any] | None:
@@ -262,7 +291,7 @@ class Rldx1Config(Config):
     num_timestep_buckets: int = 1000
 
     # State Augmentation parameters
-    state_dropout_prob: float = 0.0  # State dropout probability
+    state_dropout_prob: float = 0.3  # State dropout probability (upstream RLDXConfig default)
     state_additive_noise_scale: float = 0.0  # Scale for additive Gaussian noise on state features
     clip_outliers: bool = True  # Studio-only: gates train-time clip + inference clamp
 

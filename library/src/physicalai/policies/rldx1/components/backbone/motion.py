@@ -4,7 +4,8 @@
 
 """Motion module for RLDX-1 backbone."""
 
-from typing import cast
+from collections.abc import Callable
+from typing import Self, cast
 
 import torch
 import torch.nn.functional as F  # noqa: N812
@@ -141,6 +142,59 @@ class STSSTransformation(nn.Module):
         return rearrange(stss, "(b t l) h w u v -> b t h w 1 l u v", t=t, l=self.window[0])
 
 
+class FP32BatchNorm3d(nn.BatchNorm3d):
+    """BatchNorm3d that normalizes in fp32 and keeps running stats fp32 across dtype casts.
+
+    bf16 running stats lose precision under momentum updates, and a whole-model
+    ``.to(torch.bfloat16)`` would otherwise downcast them.
+    """
+
+    _fp32_stats = ("running_mean", "running_var")
+
+    def __init__(self, num_features: int) -> None:
+        """Initialize FP32BatchNorm3d.
+
+        Args:
+            num_features: Number of input channels.
+        """
+        super().__init__(num_features)
+        for name in self._fp32_stats:
+            setattr(self, name, getattr(self, name).float())
+
+    def _apply(self, fn: Callable[[torch.Tensor], torch.Tensor], recurse: bool = True) -> Self:  # noqa: FBT001, FBT002
+        stats = {name: getattr(self, name) for name in self._fp32_stats}
+        super()._apply(fn, recurse=recurse)
+        for name, fp32 in stats.items():
+            applied = getattr(self, name)
+            if applied.dtype != torch.float32:
+                setattr(self, name, fp32.to(applied.device))
+        return self
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Normalize ``x`` in fp32 and cast the result back to its input dtype.
+
+        Args:
+            x: Input tensor of shape ``(B, C, T, H, W)``.
+
+        Returns:
+            Normalized tensor with the same shape and dtype as ``x``.
+        """
+        self._check_input_dim(x)
+        if self.training:
+            self.num_batches_tracked.add_(1)
+        y = F.batch_norm(
+            x.float(),
+            self.running_mean,
+            self.running_var,
+            self.weight.float(),
+            self.bias.float(),
+            self.training,
+            self.momentum,
+            self.eps,
+        )
+        return y.to(x.dtype)
+
+
 class STSSExtraction(nn.Module):
     """Project STSS correlation volumes to compact channel features.
 
@@ -175,7 +229,7 @@ class STSSExtraction(nn.Module):
         elif use_syncbn:
             norm_layer = nn.SyncBatchNorm(chnls[0])
         else:
-            norm_layer = nn.BatchNorm3d(chnls[0])
+            norm_layer = FP32BatchNorm3d(chnls[0])
 
         self.conv0 = nn.Sequential(
             nn.Conv3d(
@@ -259,9 +313,9 @@ class STSSIntegration(nn.Module):
             norm_layer1 = nn.SyncBatchNorm(chnls[1])
             norm_layer2 = nn.SyncBatchNorm(chnls[2])
         else:
-            norm_layer0 = nn.BatchNorm3d(chnls[0])
-            norm_layer1 = nn.BatchNorm3d(chnls[1])
-            norm_layer2 = nn.BatchNorm3d(chnls[2])
+            norm_layer0 = FP32BatchNorm3d(chnls[0])
+            norm_layer1 = FP32BatchNorm3d(chnls[1])
+            norm_layer2 = FP32BatchNorm3d(chnls[2])
 
         self.conv0 = nn.Sequential(
             nn.Conv3d(
@@ -486,6 +540,10 @@ class MotionModule(nn.Module):
 
     def initialize_weights(self) -> None:
         """Initialize all weights in MotionModule."""
+        # Reset every submodule first: the backbone is built under no_init_weights, which skips torch defaults.
+        for m in self.modules():
+            if m is not self and hasattr(m, "reset_parameters"):
+                m.reset_parameters()
         for m in self.modules():
             if isinstance(m, nn.Linear):
                 nn.init.trunc_normal_(m.weight, std=0.02)
@@ -495,7 +553,7 @@ class MotionModule(nn.Module):
                 nn.init.kaiming_normal_(m.weight, mode="fan_out", nonlinearity="relu")
                 if m.bias is not None:
                     nn.init.constant_(m.bias, 0.0)
-            elif isinstance(m, (nn.BatchNorm2d, nn.BatchNorm3d, nn.LayerNorm)):
+            elif isinstance(m, (nn.BatchNorm2d, nn.BatchNorm3d, nn.SyncBatchNorm, nn.LayerNorm, nn.GroupNorm)):
                 nn.init.constant_(m.weight, 1.0)
                 nn.init.constant_(m.bias, 0.0)
 

@@ -25,6 +25,28 @@ from physicalai.policies.rldx1.components.backbone.adapter import VTCQwen3VLBack
 from .constants import ACTION_DIM_MASK, ACTION_PRED, BACKBONE_FEATURES, NOISE
 
 _STATE_MASK_TOKEN_KEY = "action_model.mask_token"  # noqa: S105 - state_dict key, not a secret
+# Built under no_init_weights, so a missing key here would keep uninitialized memory.
+_NO_INIT_PREFIX = "backbone.qwen_model."
+
+
+def check_missing_backbone_keys(missing: list[str]) -> None:
+    """Reject checkpoint-missing keys that nothing would initialize after loading.
+
+    Args:
+        missing: Missing keys returned by ``load_state_dict(..., strict=False)``.
+
+    Raises:
+        ValueError: If a backbone key other than a fresh motion block or LoRA adapter is missing.
+    """
+    uninitialized = [
+        key for key in missing if key.startswith(_NO_INIT_PREFIX) and ".motion_block." not in key and "lora_" not in key
+    ]
+    if uninitialized:
+        msg = (
+            f"Checkpoint is missing {len(uninitialized)} backbone parameter(s) that would stay "
+            f"uninitialized, e.g. {uninitialized[:5]}"
+        )
+        raise ValueError(msg)
 
 
 def compute_video_window_offsets(video_length: int, video_stride: int) -> list[int]:
@@ -1194,7 +1216,8 @@ class Rldx1Model(Model):
 
         Raises:
             ValueError: If the checkpoint contains parameters this model does
-                not expect (architecture mismatch).
+                not expect (architecture mismatch), or lacks backbone
+                parameters that would otherwise stay uninitialized.
         """
         state_dict: dict[str, torch.Tensor] = {}
         for shard in shard_files:
@@ -1239,6 +1262,7 @@ class Rldx1Model(Model):
                 f"parameter(s) (architecture mismatch), e.g. {unexpected[:5]}"
             )
             raise ValueError(msg)
+        check_missing_backbone_keys(missing)
 
         if missing:
             print(

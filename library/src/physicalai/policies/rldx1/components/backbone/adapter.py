@@ -151,12 +151,6 @@ class VTCQwen3VLBackbone(nn.Module):
         else:
             self.qwen_model.gradient_checkpointing_disable()
 
-        # Keep BatchNorm running stats in float32 for bf16 compatibility
-        motion_block = getattr(self.qwen_model.model.visual, "motion_block", None)
-        if motion_block is not None:
-            for m in motion_block.modules():
-                if isinstance(m, (nn.BatchNorm2d, nn.BatchNorm3d, nn.SyncBatchNorm)):
-                    m.float()
         self.qwen_linear = torch.nn.Identity()
         self.use_cog_tokens = bool(use_cog_tokens)
         self.cog_mode = cog_mode

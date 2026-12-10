@@ -12,6 +12,7 @@ import pytest
 import torch
 from safetensors.torch import save_file
 from transformers import BatchFeature
+from transformers.initialization import no_init_weights
 
 from physicalai.policies.rldx1.components.action_model.ops import RoPEEmbedder1D, SwiGLUFFN
 from physicalai.policies.rldx1.components.backbone.graph_safe_text import (
@@ -27,7 +28,7 @@ from physicalai.policies.rldx1.components.backbone.modeling_qwen3_vl import (
 from physicalai.policies.rldx1.components.backbone.motion import MotionModule, STSSTransformation
 from physicalai.policies.rldx1.config import Rldx1Config, flatten_rldx_config, motion_overrides
 from physicalai.policies.rldx1.constants import ACTION_DIM_MASK, ACTION_PRED, BACKBONE_FEATURES
-from physicalai.policies.rldx1.model import RLDXActionModel
+from physicalai.policies.rldx1.model import RLDXActionModel, check_missing_backbone_keys
 from physicalai.policies.rldx1.utils.export import (
     aligned_hidden_widths,
     build_rldx1_token_composer_params,
@@ -364,6 +365,49 @@ class TestMotionExport:
         assert torch.equal(from_tensor, from_ints)
         with pytest.raises(ValueError, match="equal"):
             module(x, [(3, 4, 4), (3, 2, 8)])
+
+
+class TestFreshMotionInit:
+    """A motion block built under ``no_init_weights`` and missing from the checkpoint."""
+
+    @pytest.mark.parametrize("use_layernorm", [True, False])
+    def test_initialize_weights_resets_norms(self, use_layernorm: bool) -> None:  # noqa: FBT001
+        """``initialize_weights`` overwrites norm params and running stats left uninitialized."""
+        with no_init_weights():
+            module = MotionModule(
+                d_in=16,
+                d_hid=8,
+                d_out=16,
+                window=(3, 3, 3),
+                ext_chnls=(8,),
+                int_chnls=(8, 8, 8),
+                use_layernorm=use_layernorm,
+            )
+        norm = module.stss_encoders[0].stss_extraction.conv0[1]
+        for tensor in (norm.weight, norm.bias, getattr(norm, "running_var", None)):
+            if tensor is not None:
+                tensor.data.fill_(float("nan"))
+
+        module.initialize_weights()
+
+        assert torch.equal(norm.weight, torch.ones_like(norm.weight))
+        assert torch.equal(norm.bias, torch.zeros_like(norm.bias))
+        if not use_layernorm:
+            assert torch.equal(norm.running_var, torch.ones_like(norm.running_var))
+        out = module(torch.randn(2 * 3 * 4 * 4, 16), [(3, 4, 4)] * 2)
+        assert torch.isfinite(out).all()
+
+    def test_missing_backbone_keys(self) -> None:
+        """Only fresh motion and LoRA keys may be missing from the no-init backbone."""
+        check_missing_backbone_keys(
+            [
+                "backbone.qwen_model.model.visual.motion_block.stss_encoders.0.ln_pre.weight",
+                "backbone.qwen_model.model.language_model.layers.0.self_attn.q_proj.lora_A.default.weight",
+                "action_model.mask_token",
+            ],
+        )
+        with pytest.raises(ValueError, match="uninitialized"):
+            check_missing_backbone_keys(["backbone.qwen_model.model.visual.blocks.0.norm1.weight"])
 
 
 class TestF16SafeVlRows:

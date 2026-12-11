@@ -3577,13 +3577,14 @@ name = "physicalai-lerobot-policy-plugin"
 version = "0.1.0"
 source = { editable = "../plugins/policies/lerobot" }
 dependencies = [
-    { name = "diffusers" },
-    { name = "lerobot", extra = ["dataset"] },
+    { name = "numpy" },
     { name = "physicalai" },
+    { name = "safetensors" },
 ]
 
 [package.optional-dependencies]
 train = [
+    { name = "diffusers" },
     { name = "lerobot", extra = ["training"] },
     { name = "physicalai-train" },
 ]
@@ -3596,8 +3597,9 @@ requires-dist = [
     { name = "physicalai", git = "https://github.com/openvinotoolkit/physicalai.git?rev=20ad14a698c66a49ea538c69d62ee3b274c4aadb" },
     { name = "physicalai-train", marker = "extra == 'train'", editable = "." },
     { name = "pytest", marker = "extra == 'tests'", specifier = ">=9.0.3" },
+    { name = "safetensors", specifier = ">=0.4.5" },
 ]
-provides-extras = ["train", "tests"]
+provides-extras = ["native", "train", "tests"]
 
 [[package]]
 name = "physicalai-train"

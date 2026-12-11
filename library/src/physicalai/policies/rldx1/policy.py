@@ -152,14 +152,11 @@ class Rldx1(Rldx1ExportMixin, Policy):
         use_bf16: Whether to use bfloat16 precision.
         gradient_checkpointing: Whether to enable activation checkpointing in
             MSAT during training.
-        compile_model: Reserved for API compatibility with other first-party
-            policies. ``Rldx1`` does not support ``torch.compile`` yet; when
-            set, the value is ignored and a warning is logged.
-        video_length: Number of VTC temporal frames per observation step. ``None``
-            (default) keeps the checkpoint value (4 for video checkpoints, 1 for
-            RLDX-1.1 ``-IMG`` checkpoints), or 4 without a checkpoint.
-        video_stride: Action-step stride between VTC video frames. ``None``
-            (default) keeps the checkpoint value, or 2 without a checkpoint.
+        compile_model: Compile the action head's inference path with ``torch.compile``;
+            the VLM backbone and training stay eager. On Intel XPU, Inductor kernel fusion
+            is limited to avoid a miscompile seen on the Intel Core Ultra Series 3 iGPU.
+        video_length: Number of VTC temporal frames per observation step (default 4).
+        video_stride: Action-step stride between VTC video frames (default 2).
             With ``video_length=4, video_stride=2`` the offsets are ``[-6,-4,-2,0]``
             (600 ms at 10 fps). Set ``video_stride=1`` for contiguous frames.
         state_dropout_prob: Train-time state-feature dropout. Default 0.3, matching the
@@ -250,8 +247,7 @@ class Rldx1(Rldx1ExportMixin, Policy):
             ValueError: If ``use_motion`` is on with a single-frame ``video_length``.
         """
         super().__init__(n_action_steps=n_action_steps)
-        if compile_model:
-            logger.warning("compile_model is not yet supported for Rldx1; ignoring request")
+        self.compile_model = compile_model
         self._camera_names: list[str] = []
 
         shard_files = None
@@ -596,6 +592,9 @@ class Rldx1(Rldx1ExportMixin, Policy):
                 for _, p in self.model.backbone.named_parameters():
                     if p.requires_grad:
                         p.data = p.data.to(torch.float32)
+
+        if self.compile_model:
+            self.model.enable_compile()
 
         self._preprocessor, self._postprocessor = make_rldx1_transforms(
             stats=dataset_stats,  # type: ignore[arg-type]

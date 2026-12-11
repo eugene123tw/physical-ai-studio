@@ -210,6 +210,7 @@ class Qwen3VLVisionAttention(nn.Module):
         )
         cos, sin = position_embeddings
         query_states, key_states = apply_rotary_pos_emb_vision(query_states, key_states, cos, sin)
+        token_major = (query_states, key_states, value_states)
 
         query_states = query_states.transpose(0, 1).unsqueeze(0)
         key_states = key_states.transpose(0, 1).unsqueeze(0)
@@ -243,10 +244,12 @@ class Qwen3VLVisionAttention(nn.Module):
             chunk = lengths[0]
             if self.config._attn_implementation == "sdpa" and all(length == chunk for length in lengths):
                 # Equal-size images: one batched call instead of one per image.
+                # A single permute from the token-major layout folds into SDPA in OpenVINO;
+                # transpose + reshape + transpose leaves a standalone Transpose kernel.
                 count = len(lengths)
                 batched = [
-                    tensor.reshape(self.num_heads, count, chunk, -1).transpose(0, 1)
-                    for tensor in (query_states, key_states, value_states)
+                    tensor.reshape(count, chunk, self.num_heads, -1).transpose(1, 2)
+                    for tensor in token_major
                 ]
                 attn_output = F.scaled_dot_product_attention(
                     *batched,
